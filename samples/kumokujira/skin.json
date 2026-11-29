@@ -3,9 +3,9 @@
   "schemaVersion": 1,
   "id": "kumokujira-sample",
   "name": "くもくじら（見本）",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "author": "PL Player",
-  "description": "スキン作りの見本。雲に乗ったくじらの立ち絵、夜の海の色（Dark）と昼の海の色（Light）、ボタンのアイコン全部（35 種類）、ウィンドウとタスクトレイのアイコンが入っています。絵は図形だけで描いたもの",
+  "description": "スキン作りの見本。雲に乗ったくじらの立ち絵、夜の海の色（Dark）と昼の海の色（Light）、ボタンのアイコン全部（35 種類。Dark 用と Light 用）、ウィンドウとタスクトレイのアイコンが入っています。アイコンは AI で描いた絵を元にしたもの、立ち絵は図形だけで描いたもの",
   "minAppVersion": "3.12.0",
   "parts": {
     "appearance": {
@@ -50,56 +50,182 @@
       }
     },
     "icons": {
-      "IconMusic": "icons/IconMusic.png",
-      "IconUser": "icons/IconUser.png",
-      "IconDisc": "icons/IconDisc.png",
-      "IconTag": "icons/IconTag.png",
-      "IconClockPlus": "icons/IconClockPlus.png",
-      "IconHistory": "icons/IconHistory.png",
-      "IconStar": {
-        "outline": "icons/IconStar/outline.png",
-        "filled": "icons/IconStar/filled.png"
+      "IconMusic": {
+        "dark": "icons/IconMusic-dark.png",
+        "light": "icons/IconMusic-light.png"
       },
-      "IconList": "icons/IconList.png",
-      "IconQueue": "icons/IconQueue.png",
-      "IconSettings": "icons/IconSettings.png",
-      "IconSearch": "icons/IconSearch.png",
-      "IconPlus": "icons/IconPlus.png",
-      "IconFolderPlus": "icons/IconFolderPlus.png",
-      "IconFilePlus": "icons/IconFilePlus.png",
-      "IconPlay": "icons/IconPlay.png",
-      "IconPause": "icons/IconPause.png",
-      "IconNext": "icons/IconNext.png",
-      "IconPrev": "icons/IconPrev.png",
+      "IconUser": {
+        "dark": "icons/IconUser-dark.png",
+        "light": "icons/IconUser-light.png"
+      },
+      "IconDisc": {
+        "dark": "icons/IconDisc-dark.png",
+        "light": "icons/IconDisc-light.png"
+      },
+      "IconTag": {
+        "dark": "icons/IconTag-dark.png",
+        "light": "icons/IconTag-light.png"
+      },
+      "IconClockPlus": {
+        "dark": "icons/IconClockPlus-dark.png",
+        "light": "icons/IconClockPlus-light.png"
+      },
+      "IconHistory": {
+        "dark": "icons/IconHistory-dark.png",
+        "light": "icons/IconHistory-light.png"
+      },
+      "IconStar": {
+        "outline": {
+          "dark": "icons/IconStar/outline-dark.png",
+          "light": "icons/IconStar/outline-light.png"
+        },
+        "filled": {
+          "dark": "icons/IconStar/filled-dark.png",
+          "light": "icons/IconStar/filled-light.png"
+        }
+      },
+      "IconList": {
+        "dark": "icons/IconList-dark.png",
+        "light": "icons/IconList-light.png"
+      },
+      "IconQueue": {
+        "dark": "icons/IconQueue-dark.png",
+        "light": "icons/IconQueue-light.png"
+      },
+      "IconSettings": {
+        "dark": "icons/IconSettings-dark.png",
+        "light": "icons/IconSettings-light.png"
+      },
+      "IconSearch": {
+        "dark": "icons/IconSearch-dark.png",
+        "light": "icons/IconSearch-light.png"
+      },
+      "IconPlus": {
+        "dark": "icons/IconPlus-dark.png",
+        "light": "icons/IconPlus-light.png"
+      },
+      "IconFolderPlus": {
+        "dark": "icons/IconFolderPlus-dark.png",
+        "light": "icons/IconFolderPlus-light.png"
+      },
+      "IconFilePlus": {
+        "dark": "icons/IconFilePlus-dark.png",
+        "light": "icons/IconFilePlus-light.png"
+      },
+      "IconPlay": {
+        "dark": "icons/IconPlay-dark.png",
+        "light": "icons/IconPlay-light.png"
+      },
+      "IconPause": {
+        "dark": "icons/IconPause-dark.png",
+        "light": "icons/IconPause-light.png"
+      },
+      "IconNext": {
+        "dark": "icons/IconNext-dark.png",
+        "light": "icons/IconNext-light.png"
+      },
+      "IconPrev": {
+        "dark": "icons/IconPrev-dark.png",
+        "light": "icons/IconPrev-light.png"
+      },
       "IconShuffle": {
-        "off": "icons/IconShuffle/off.png",
-        "on": "icons/IconShuffle/on.png"
+        "off": {
+          "dark": "icons/IconShuffle/off-dark.png",
+          "light": "icons/IconShuffle/off-light.png"
+        },
+        "on": {
+          "dark": "icons/IconShuffle/on-dark.png",
+          "light": "icons/IconShuffle/on-light.png"
+        }
       },
       "IconRepeat": {
-        "off": "icons/IconRepeat/off.png",
-        "all": "icons/IconRepeat/all.png",
-        "one": "icons/IconRepeat/one.png"
+        "off": {
+          "dark": "icons/IconRepeat/off-dark.png",
+          "light": "icons/IconRepeat/off-light.png"
+        },
+        "all": {
+          "dark": "icons/IconRepeat/all-dark.png",
+          "light": "icons/IconRepeat/all-light.png"
+        },
+        "one": {
+          "dark": "icons/IconRepeat/one-dark.png",
+          "light": "icons/IconRepeat/one-light.png"
+        }
       },
       "IconVolume": {
-        "muted": "icons/IconVolume/muted.png",
-        "zero": "icons/IconVolume/zero.png",
-        "low": "icons/IconVolume/low.png",
-        "high": "icons/IconVolume/high.png"
+        "muted": {
+          "dark": "icons/IconVolume/muted-dark.png",
+          "light": "icons/IconVolume/muted-light.png"
+        },
+        "zero": {
+          "dark": "icons/IconVolume/zero-dark.png",
+          "light": "icons/IconVolume/zero-light.png"
+        },
+        "low": {
+          "dark": "icons/IconVolume/low-dark.png",
+          "light": "icons/IconVolume/low-light.png"
+        },
+        "high": {
+          "dark": "icons/IconVolume/high-dark.png",
+          "light": "icons/IconVolume/high-light.png"
+        }
       },
-      "IconX": "icons/IconX.png",
-      "IconTrash": "icons/IconTrash.png",
-      "IconEdit": "icons/IconEdit.png",
-      "IconImage": "icons/IconImage.png",
-      "IconSidebar": "icons/IconSidebar.png",
-      "IconRefresh": "icons/IconRefresh.png",
-      "IconFolder": "icons/IconFolder.png",
-      "IconChevron": "icons/IconChevron.png",
-      "IconBars": "icons/IconBars.png",
-      "IconLyrics": "icons/IconLyrics.png",
-      "IconBack": "icons/IconBack.png",
-      "IconLyricsRow": "icons/IconLyricsRow.png",
-      "IconRanking": "icons/IconRanking.png",
-      "IconShufflePlay": "icons/IconShufflePlay.png"
+      "IconX": {
+        "dark": "icons/IconX-dark.png",
+        "light": "icons/IconX-light.png"
+      },
+      "IconTrash": {
+        "dark": "icons/IconTrash-dark.png",
+        "light": "icons/IconTrash-light.png"
+      },
+      "IconEdit": {
+        "dark": "icons/IconEdit-dark.png",
+        "light": "icons/IconEdit-light.png"
+      },
+      "IconImage": {
+        "dark": "icons/IconImage-dark.png",
+        "light": "icons/IconImage-light.png"
+      },
+      "IconSidebar": {
+        "dark": "icons/IconSidebar-dark.png",
+        "light": "icons/IconSidebar-light.png"
+      },
+      "IconRefresh": {
+        "dark": "icons/IconRefresh-dark.png",
+        "light": "icons/IconRefresh-light.png"
+      },
+      "IconFolder": {
+        "dark": "icons/IconFolder-dark.png",
+        "light": "icons/IconFolder-light.png"
+      },
+      "IconChevron": {
+        "dark": "icons/IconChevron-dark.png",
+        "light": "icons/IconChevron-light.png"
+      },
+      "IconBars": {
+        "dark": "icons/IconBars-dark.png",
+        "light": "icons/IconBars-light.png"
+      },
+      "IconLyrics": {
+        "dark": "icons/IconLyrics-dark.png",
+        "light": "icons/IconLyrics-light.png"
+      },
+      "IconBack": {
+        "dark": "icons/IconBack-dark.png",
+        "light": "icons/IconBack-light.png"
+      },
+      "IconLyricsRow": {
+        "dark": "icons/IconLyricsRow-dark.png",
+        "light": "icons/IconLyricsRow-light.png"
+      },
+      "IconRanking": {
+        "dark": "icons/IconRanking-dark.png",
+        "light": "icons/IconRanking-light.png"
+      },
+      "IconShufflePlay": {
+        "dark": "icons/IconShufflePlay-dark.png",
+        "light": "icons/IconShufflePlay-light.png"
+      }
     },
     "application": {
       "window": "app/window.png",

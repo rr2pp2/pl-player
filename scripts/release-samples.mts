@@ -1,4 +1,5 @@
-// 配布の zip に入れる「見本」フォルダ（v3.9.1。v3.11.0 で見本スキンを2つにし、アイコンを1つずつ入れる用のフォルダを足した）。
+// 配布の zip に入れる「見本」フォルダ（v3.9.1。v3.11.0 で見本スキンを2つにし、アイコンを1つずつ入れる用のフォルダを足した。
+// v3.13.0 で見本スキンのアイコンを描き直し、Dark 用と Light 用を分けた）。
 // 配布用ビルド scripts/release.mts が使う。
 // 中身：
 //   - 立ち絵の絵：くじら2枚（アプリに最初から入っている絵と同じファイル。samples\kujira\。Rust は src-tauri\src\skins\sample.rs が埋め込む）と
@@ -7,7 +8,8 @@
 //     samples\kujira\ の絵を character\ として足す（くじらの絵を2か所に持たないため）。並び（skin.json を先頭に、残りは名前の順）は
 //     Rust のテスト skins::sample::tests::sample_skin_zip と同じで、そちらが今のアプリの取り込みに通す
 //   - アイコンを1つずつ入れる用のフォルダ「アイコン\くじら\」「アイコン\ペンギン\」：スキンの zip と同じ絵を、設定の「アイコン」の欄の
-//     枠の日本語の名前（src\skins\iconSlots.ts の ICON_SLOTS）で並べたもの。使う人が、どの枠に落とすか迷わないように
+//     枠の日本語の名前（src\skins\iconSlots.ts の ICON_SLOTS）で並べたもの。使う人が、どの枠に落とすか迷わないように。
+//     手で入れるアイコンは Dark・Light 共通の1枚なので、テーマで分けた枠は、縁を付けて両方の背景で読めるほう（SampleSkin.iconTheme）を入れる
 //   - 使い方（scripts\release-samples-README.md を型にする）
 // 配る絵に、作った PC・ソフト・日時を書ける PNG の塊（tEXt など）があれば止める（書かれていても目では見えないため）
 import { readdirSync, readFileSync } from "node:fs";
@@ -31,6 +33,11 @@ export interface SampleSkin {
   label: string;
   /** フォルダの外から足すファイル（zip の中の名前, samples\ からの場所） */
   extra: readonly (readonly [string, string])[];
+  /**
+   * アイコンのフォルダに入れる絵のテーマ（v3.13.0）。skin.json が `{"dark": …, "light": …}` と分けている枠で、こちらの絵を使う。
+   * 縁を付けたほう（くもくじらは Light 用の濃い縁、ペンギンは Dark 用の明るい縁）は、どちらの背景でも読めるため
+   */
+  iconTheme: "dark" | "light";
 }
 
 /** スキンの見本（並びは見本フォルダの並び） */
@@ -41,12 +48,13 @@ export const SAMPLE_SKINS: readonly SampleSkin[] = [
     id: "kumokujira-sample",
     name: "くもくじら（見本）",
     label: "くじら",
+    iconTheme: "light",
     extra: [
       ["character/playing.png", "kujira/playing.png"],
       ["character/stopped.png", "kujira/stopped.png"],
     ],
   },
-  { zip: "ペンギン.zip", dir: "penguin", id: "penguin-sample", name: "ペンギン（見本）", label: "ペンギン", extra: [] },
+  { zip: "ペンギン.zip", dir: "penguin", id: "penguin-sample", name: "ペンギン（見本）", label: "ペンギン", iconTheme: "dark", extra: [] },
 ];
 
 /** 見本フォルダの中の名前と、リポジトリの中の元のファイル（samples\ から） */
@@ -136,7 +144,17 @@ export function iconFileName(slot: IconSlot): string {
   return `${clean(slot.label)}${slot.stateLabel ? `_${clean(slot.stateLabel)}` : ""}.png`;
 }
 
-/** スキンの見本の skin.json から、枠ごとの絵（アイコンのファイルの名前, samples\ からの場所）を引く。無い枠があれば投げる */
+/** 枠の値から1枚を選ぶ：文字ならそれ、`{"dark", "light"}` なら theme のほう（v3.13.0）。それ以外は undefined */
+function pickTheme(v: unknown, theme: "dark" | "light"): unknown {
+  if (typeof v === "string") return v;
+  if (v && typeof v === "object" && ("dark" in v || "light" in v)) return (v as Record<string, unknown>)[theme];
+  return undefined;
+}
+
+/**
+ * スキンの見本の skin.json から、枠ごとの絵（アイコンのファイルの名前, samples\ からの場所）を引く。無い枠があれば投げる。
+ * テーマで分けた枠は skin.iconTheme の絵（v3.13.0）
+ */
 export function iconFiles(project: string, skin: SampleSkin): [string, string][] {
   const manifest = JSON.parse(readFileSync(fromSamples(project, `${skin.dir}/skin.json`), "utf8"));
   const icons = manifest.parts?.icons ?? {};
@@ -148,7 +166,9 @@ export function iconFiles(project: string, skin: SampleSkin): [string, string][]
     else if (slot.name === "AppTray") inZip = typeof app.tray === "string" ? app.tray : app.window;
     else {
       const v = icons[slot.name];
-      inZip = typeof v === "string" ? v : v?.[slot.state] ?? v?.default;
+      // 状態のある枠は状態（無ければ default）を引いてから、テーマを選ぶ。状態の無い枠は、そのままテーマを選ぶ
+      const byState = typeof v === "object" && v !== null && !("dark" in v || "light" in v) ? (v[slot.state] ?? v.default) : v;
+      inZip = pickTheme(byState, skin.iconTheme);
     }
     if (typeof inZip !== "string" || !inZip.endsWith(".png")) throw new Error(`見本のスキン ${skin.dir} に、アイコンの枠 ${slot.name}/${slot.state} の PNG がありません`);
     const rel = where.get(inZip);

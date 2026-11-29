@@ -1,6 +1,8 @@
-//! 見本の立ち絵「くじら」（v3.9.1）のテスト。新しく入れた人は選ぶ・上げた人は選ばない・消したら戻らない・30 体の上限・
+//! 見本の立ち絵「くじら」（v3.9.1）と「ペンギン」（v3.13.0）のテスト。新しく入れた人はくじらだけ選ぶ・上げた人は選ばない・
+//! 3.12.x から上げた人（くじらを残した・消した）にはペンギンだけが一度足される・消したら戻らない・30 体の上限・
 //! 入れられなかったら次の起動でもう一度・印を書けなければ作らない・作業中の印のまま落ちたら入れ直さない・設定の zip の読み込みで印が変わらない・ほかの立ち絵と同じに扱えること。
-//! あわせて、配布の zip に入れるスキンの見本（くもくじら・ペンギン。v3.11.0 から全部入り）が今のアプリの取り込みを通り、アイコンが全部使われること。
+//! あわせて、配布の zip に入れるスキンの見本（くもくじら・ペンギン。v3.11.0 から全部入り。v3.13.0 でアイコンを Dark 用と Light 用に分けた）が
+//! 今のアプリの取り込みを通り、アイコンが全部使われること。
 
 use std::fs;
 use std::path::PathBuf;
@@ -14,8 +16,10 @@ use crate::skins::testkit::*;
 const VER: &str = "3.9.1";
 /// 見本のスキンを通すアプリの版（今の版）。v3.12.0 から見本は IconShufflePlay を持つので、minAppVersion は 3.12.0
 const SKIN_APP_VER: &str = env!("CARGO_PKG_VERSION");
-/// 見本のスキンの minAppVersion（IconShufflePlay を知らない 3.11.1 までの版は、知らない名前として取り込みを断るため）
+/// 見本のスキンの minAppVersion（IconShufflePlay を知らない 3.11.1 までの版は、知らない名前として取り込みを断るため。
+/// v3.13.0 の見本は 89 ファイルで、3.11.1 までの上限 64 も超える）
 const SKIN_MIN_APP_VER: &str = "3.12.0";
+const HANDLED: [Outcome; 2] = [Outcome::AlreadyHandled, Outcome::AlreadyHandled];
 
 fn base(tag: &str) -> PathBuf {
     let b = crate::test_tmp().join(format!("plp-sample-{tag}-{}", std::process::id()));
@@ -36,8 +40,17 @@ fn mark_value(db: &Db) -> Option<serde_json::Value> {
     db::settings::get(db, MARK_KEY).unwrap()
 }
 
+/// 一覧の名前（並びは作った時刻の順。同じミリ秒に作ると id の順になるので、テストでは並べ替えて比べる）
 fn names(d: &Dirs) -> Vec<String> {
-    avatars::list(d).into_iter().map(|a| a.name).collect()
+    let mut v: Vec<String> = avatars::list(d).into_iter().map(|a| a.name).collect();
+    v.sort();
+    v
+}
+
+fn sorted(v: &[&str]) -> Vec<String> {
+    let mut v: Vec<String> = v.iter().map(|s| s.to_string()).collect();
+    v.sort();
+    v
 }
 
 fn small_avatar(d: &Dirs, name: &str) -> String {
@@ -45,37 +58,64 @@ fn small_avatar(d: &Dirs, name: &str) -> String {
     avatars::create(d, name, &p, None).unwrap().id
 }
 
-/// 新しく入れた人：くじらを入れ、使う立ち絵にも選んで保存する（初めての起動から右に出る）。二度目からは何もしない
+fn both_added(out: [Outcome; 2]) -> (String, String) {
+    match out {
+        [Outcome::Added(k), Outcome::Added(p)] => (k, p),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// 3.12.x までの版で、くじらだけを入れた形（印は kujira だけ）
+fn as_3_12(db: &Db, d: &Dirs) -> String {
+    let Outcome::Added(id) = install_sample(db, d, &SAMPLES[0]) else { panic!() };
+    assert_eq!(mark_value(db), Some(serde_json::json!({ "kujira": "added" })));
+    id
+}
+
+/// 見本の並びと絵：くじら → ペンギン。絵はリポジトリの見本と同じファイル
 #[test]
-fn fresh_install_adds_and_chooses_kujira() {
+fn samples_are_kujira_then_penguin() {
+    assert_eq!(SAMPLES.each_ref().map(|s| (s.key, s.name)), [(KUJIRA, KUJIRA_NAME), (PENGUIN, PENGUIN_NAME)]);
+    assert_eq!(fs::read(samples_root().join("penguin").join("character").join("playing.png")).unwrap(), PENGUIN_PLAYING);
+    assert_eq!(fs::read(samples_root().join("penguin").join("character").join("stopped.png")).unwrap(), PENGUIN_STOPPED);
+    assert_ne!(KUJIRA_PLAYING, PENGUIN_PLAYING);
+}
+
+/// 新しく入れた人：くじらとペンギンを入れ、くじらだけを使う立ち絵にも選んで保存する（初めての起動から右にくじらが出る）。二度目からは何もしない
+#[test]
+fn fresh_install_adds_both_and_chooses_kujira() {
     let db = mem_db("fresh");
     let d = dirs("fresh");
     let mut s = store::load(&db);
-    let out = install_at_start(&db, &d, true, &mut s);
-    let Outcome::Added(id) = out else { panic!("{out:?}") };
-    assert_eq!(names(&d), [KUJIRA_NAME]);
+    let (id, pid) = both_added(install_at_start(&db, &d, true, &mut s));
+    assert_eq!(names(&d), sorted(&[KUJIRA_NAME, PENGUIN_NAME]));
     assert_eq!(s.skin.avatar, format!("avatar:{id}"));
+    assert_ne!(s.skin.avatar, format!("avatar:{pid}"));
     assert!(s.skin.character_visible);
     // 保存してある（次の起動でも同じ）
     assert_eq!(store::load(&db).skin.avatar, format!("avatar:{id}"));
-    assert_eq!(mark_value(&db), Some(serde_json::json!({ "kujira": "added" })));
+    assert_eq!(mark_value(&db), Some(serde_json::json!({ "kujira": "added", "penguin": "added" })));
     // 使う立ち絵として解ける（スキンは既定のまま）
     let r = avatars::resolve(&s.skin.avatar, None, false, |i| avatars::load(&d, i).map(|a| a.character()), |_| Ok(None));
     assert!(r.fallback.is_none());
     let c = r.character.unwrap();
     assert_eq!((c.playing.width, c.playing.height, c.stopped.width, c.stopped.height), (450, 950, 450, 950));
+    // 一覧はくじらが先（作った順。同じミリ秒でなければ）
+    let list = avatars::list(&d);
+    assert!(list.iter().any(|a| a.id == id && a.name == KUJIRA_NAME));
+    assert!(list.iter().any(|a| a.id == pid && a.name == PENGUIN_NAME));
     // 次の起動（DB がもうある）・もう一度「新しく入れた人」と言われても、入れ直さない
     for fresh in [false, true] {
         let mut again = store::load(&db);
-        assert_eq!(install_at_start(&db, &d, fresh, &mut again), Outcome::AlreadyHandled);
+        assert_eq!(install_at_start(&db, &d, fresh, &mut again), HANDLED);
         assert_eq!(again, store::load(&db));
     }
-    assert_eq!(avatars::count(&d), 1);
+    assert_eq!(avatars::count(&d), 2);
 }
 
-/// 前の版から上げた人：一覧に足すだけ。使う立ち絵・見た目は変えない（設定を一度も変えていない人も、DB があれば上げた人）
+/// 3.9.0 までの版から上げた人：一覧に2つとも足すだけ。使う立ち絵・見た目は変えない（設定を一度も変えていない人も、DB があれば上げた人）
 #[test]
-fn upgrade_adds_kujira_but_keeps_the_choice() {
+fn upgrade_adds_both_but_keeps_the_choice() {
     for (i, before) in [None, Some("skin"), Some("none"), Some("skin:quiet-paper"), Some("mine")].into_iter().enumerate() {
         let db = mem_db(&format!("upgrade_{i}"));
         let d = dirs(&format!("upgrade-{i}"));
@@ -88,44 +128,123 @@ fn upgrade_adds_kujira_but_keeps_the_choice() {
         let raw_before = db::settings::get(&db, "app").unwrap();
         let mut s = store::load(&db);
         let loaded = s.clone();
-        assert!(matches!(install_at_start(&db, &d, false, &mut s), Outcome::Added(_)), "{before:?}");
+        both_added(install_at_start(&db, &d, false, &mut s));
         assert_eq!(s, loaded, "{before:?}");
         // 設定は書かない（値が無かった人は無いまま）
         assert_eq!(db::settings::get(&db, "app").unwrap(), raw_before, "{before:?}");
-        assert_eq!(names(&d), ["Mine", KUJIRA_NAME], "{before:?}");
+        assert_eq!(names(&d), sorted(&["Mine", KUJIRA_NAME, PENGUIN_NAME]), "{before:?}");
     }
 }
 
-/// 使う人が消したら、次の起動でも戻らない（新しく入れた人として起動し直しても）
+/// 3.12.x から上げた人（くじらの印がある）：くじらを残している人にも消した人にも、ペンギンだけが一度足される。
+/// 使う立ち絵（くじら・スキン・出さない）は変えない。新しく入れた人と言われても、くじらはこの起動で入れていないので選び直さない
 #[test]
-fn deleted_kujira_does_not_come_back() {
-    let db = mem_db("deleted");
-    let d = dirs("deleted");
-    let mut s = store::load(&db);
-    let Outcome::Added(id) = install_at_start(&db, &d, true, &mut s) else { panic!() };
-    avatars::delete(&d, &id).unwrap();
-    for fresh in [false, true] {
+fn upgrade_from_3_12_adds_only_penguin_once() {
+    for keep_kujira in [true, false] {
+        for (j, choose) in ["kujira", "skin", "none"].into_iter().enumerate() {
+            let tag = format!("from312_{keep_kujira}_{j}");
+            let db = mem_db(&tag);
+            let d = dirs(&tag.replace('_', "-"));
+            let kujira = as_3_12(&db, &d);
+            if !keep_kujira {
+                avatars::delete(&d, &kujira).unwrap();
+            }
+            if choose == "kujira" && keep_kujira {
+                let mut s = store::load(&db);
+                s.skin.set_avatar(&format!("avatar:{kujira}"));
+                store::save(&db, &s).unwrap();
+            } else if choose != "kujira" {
+                let mut s = store::load(&db);
+                s.skin.set_avatar(choose);
+                store::save(&db, &s).unwrap();
+            }
+            let raw_before = db::settings::get(&db, "app").unwrap();
+            for fresh in [false, true] {
+                let mut s = store::load(&db);
+                let loaded = s.clone();
+                let out = install_at_start(&db, &d, fresh, &mut s);
+                if fresh {
+                    // 2回目の起動：もう何もしない
+                    assert_eq!(out, HANDLED, "{tag}");
+                } else {
+                    assert_eq!(out[0], Outcome::AlreadyHandled, "{tag}");
+                    assert!(matches!(out[1], Outcome::Added(_)), "{tag} {out:?}");
+                }
+                assert_eq!(s, loaded, "{tag}");
+                assert_eq!(db::settings::get(&db, "app").unwrap(), raw_before, "{tag}");
+            }
+            let want: &[&str] = if keep_kujira { &[KUJIRA_NAME, PENGUIN_NAME] } else { &[PENGUIN_NAME] };
+            assert_eq!(names(&d), sorted(want), "{tag}");
+            assert_eq!(mark_value(&db), Some(serde_json::json!({ "kujira": "added", "penguin": "added" })), "{tag}");
+            // ペンギンを消しても戻らない（くじらも戻らない）
+            let penguin = avatars::list(&d).into_iter().find(|a| a.name == PENGUIN_NAME).unwrap().id;
+            avatars::delete(&d, &penguin).unwrap();
+            for fresh in [false, true] {
+                let mut s = store::load(&db);
+                assert_eq!(install_at_start(&db, &d, fresh, &mut s), HANDLED, "{tag}");
+            }
+            let want: &[&str] = if keep_kujira { &[KUJIRA_NAME] } else { &[] };
+            assert_eq!(names(&d), sorted(want), "{tag}");
+        }
+    }
+}
+
+/// 使う人が消したら、次の起動でも戻らない（新しく入れた人として起動し直しても）。片方だけ消しても、もう片方は残る
+#[test]
+fn deleted_samples_do_not_come_back() {
+    for which in [0usize, 1, 2] {
+        let db = mem_db(&format!("deleted_{which}"));
+        let d = dirs(&format!("deleted-{which}"));
         let mut s = store::load(&db);
-        assert_eq!(install_at_start(&db, &d, fresh, &mut s), Outcome::AlreadyHandled);
-        assert_eq!(avatars::count(&d), 0);
+        let (id, pid) = both_added(install_at_start(&db, &d, true, &mut s));
+        if which != 1 {
+            avatars::delete(&d, &id).unwrap();
+        }
+        if which != 0 {
+            avatars::delete(&d, &pid).unwrap();
+        }
+        for fresh in [false, true] {
+            let mut s = store::load(&db);
+            assert_eq!(install_at_start(&db, &d, fresh, &mut s), HANDLED);
+        }
+        let want: &[&str] = match which {
+            0 => &[PENGUIN_NAME],
+            1 => &[KUJIRA_NAME],
+            _ => &[],
+        };
+        assert_eq!(names(&d), sorted(want), "{which}");
     }
 }
 
-/// 30 体が埋まっていたら足さず、入れたことにする（あとで枠を空けても入らない）。新しく入れた人でも選ばない
+/// 30 体が埋まっていたら足さず、入れたことにする（あとで枠を空けても入らない）。新しく入れた人でも選ばない。
+/// 29 体なら、くじらだけが入り、ペンギンは入れたことにする（新しく入れた人ならくじらを選ぶ）
 #[test]
-fn full_avatars_skip_kujira_for_good() {
+fn full_avatars_skip_samples_for_good() {
     let db = mem_db("full");
     let d = dirs("full");
     let ids: Vec<String> = (0..MAX_AVATARS).map(|i| small_avatar(&d, &format!("A{i}"))).collect();
     let mut s = store::load(&db);
-    assert_eq!(install_at_start(&db, &d, true, &mut s), Outcome::Full);
+    assert_eq!(install_at_start(&db, &d, true, &mut s), [Outcome::Full, Outcome::Full]);
     assert_eq!(s.skin.avatar, CHOICE_SKIN);
     assert_eq!(avatars::count(&d), MAX_AVATARS);
-    assert!(!names(&d).iter().any(|n| n == KUJIRA_NAME));
-    assert_eq!(mark_value(&db), Some(serde_json::json!({ "kujira": "full" })));
+    assert!(!names(&d).iter().any(|n| n == KUJIRA_NAME || n == PENGUIN_NAME));
+    assert_eq!(mark_value(&db), Some(serde_json::json!({ "kujira": "full", "penguin": "full" })));
     avatars::delete(&d, &ids[0]).unwrap();
-    assert_eq!(install_once(&db, &d), Outcome::AlreadyHandled);
+    assert_eq!(install_once(&db, &d), HANDLED);
     assert_eq!(avatars::count(&d), MAX_AVATARS - 1);
+
+    let db = mem_db("almost_full");
+    let d = dirs("almost-full");
+    for i in 0..MAX_AVATARS - 1 {
+        small_avatar(&d, &format!("A{i}"));
+    }
+    let mut s = store::load(&db);
+    let out = install_at_start(&db, &d, true, &mut s);
+    let Outcome::Added(id) = &out[0] else { panic!("{out:?}") };
+    assert_eq!(out[1], Outcome::Full);
+    assert_eq!(s.skin.avatar, format!("avatar:{id}"));
+    assert_eq!(avatars::count(&d), MAX_AVATARS);
+    assert_eq!(mark_value(&db), Some(serde_json::json!({ "kujira": "added", "penguin": "full" })));
 }
 
 /// 入れられなかった（立ち絵のフォルダに書けない）ときは印を付けず、次の起動でもう一度試す。そのときは上げた人と同じ（選ばない）
@@ -136,15 +255,16 @@ fn failed_install_is_retried_without_choosing() {
     let d = Dirs::new(&b);
     fs::write(&d.avatars, b"not a folder").unwrap();
     let mut s = store::load(&db);
-    assert!(matches!(install_at_start(&db, &d, true, &mut s), Outcome::Failed(_)));
+    let out = install_at_start(&db, &d, true, &mut s);
+    assert!(out.iter().all(|o| matches!(o, Outcome::Failed(_))), "{out:?}");
     assert_eq!(s.skin.avatar, CHOICE_SKIN);
     assert_eq!(mark_value(&db), None);
     assert!(db::settings::get(&db, "app").unwrap().is_none());
     fs::remove_file(&d.avatars).unwrap();
     let mut s = store::load(&db);
-    assert!(matches!(install_at_start(&db, &d, false, &mut s), Outcome::Added(_)));
+    both_added(install_at_start(&db, &d, false, &mut s));
     assert_eq!(s.skin.avatar, CHOICE_SKIN);
-    assert_eq!(names(&d), [KUJIRA_NAME]);
+    assert_eq!(names(&d), sorted(&[KUJIRA_NAME, PENGUIN_NAME]));
 }
 
 /// settings 表の印への書き込みを断る（ディスクが一杯・DB が壊れたなどの代わり）。`when` は SQLite の条件（NEW・OLD が使える）
@@ -174,7 +294,8 @@ fn unwritable_mark_adds_nothing() {
     block_mark(&db, "nomark", &["INSERT", "UPDATE"], "1");
     for fresh in [true, false, false] {
         let mut s = store::load(&db);
-        assert!(matches!(install_at_start(&db, &d, fresh, &mut s), Outcome::Failed(_)));
+        let out = install_at_start(&db, &d, fresh, &mut s);
+        assert!(out.iter().all(|o| matches!(o, Outcome::Failed(_))), "{out:?}");
         assert_eq!(s.skin.avatar, CHOICE_SKIN);
         assert_eq!(avatars::count(&d), 0);
         assert_eq!(mark_value(&db), None);
@@ -182,25 +303,37 @@ fn unwritable_mark_adds_nothing() {
     assert!(db::settings::get(&db, "app").unwrap().is_none());
     unblock_mark(&db, "nomark", &["INSERT", "UPDATE"]);
     let mut s = store::load(&db);
-    assert!(matches!(install_at_start(&db, &d, false, &mut s), Outcome::Added(_)));
+    both_added(install_at_start(&db, &d, false, &mut s));
     assert_eq!(s.skin.avatar, CHOICE_SKIN);
-    assert_eq!(names(&d), [KUJIRA_NAME]);
-    assert_eq!(mark_value(&db), Some(serde_json::json!({ "kujira": "added" })));
+    assert_eq!(names(&d), sorted(&[KUJIRA_NAME, PENGUIN_NAME]));
+    assert_eq!(mark_value(&db), Some(serde_json::json!({ "kujira": "added", "penguin": "added" })));
 }
 
-/// 作業中の印が残っていたら（作った直後に落ちたなど）、次の起動では入れ直さない（新しく入れた人として起動しても）
+/// 作業中の印が残っていたら（作った直後に落ちたなど）、次の起動では入れ直さない（新しく入れた人として起動しても）。
+/// 印は見本ごとなので、くじらが作業中のままでもペンギンは入る
 #[test]
 fn pending_mark_is_not_retried() {
     let db = mem_db("pending");
     let d = dirs("pending");
-    db::settings::set(&db, MARK_KEY, &serde_json::json!({ "kujira": "pending" })).unwrap();
+    db::settings::set(&db, MARK_KEY, &serde_json::json!({ "kujira": "pending", "penguin": "pending" })).unwrap();
     for fresh in [true, false] {
         let mut s = store::load(&db);
-        assert_eq!(install_at_start(&db, &d, fresh, &mut s), Outcome::AlreadyHandled);
+        assert_eq!(install_at_start(&db, &d, fresh, &mut s), HANDLED);
         assert_eq!(s.skin.avatar, CHOICE_SKIN);
         assert_eq!(avatars::count(&d), 0);
     }
-    assert_eq!(mark_value(&db), Some(serde_json::json!({ "kujira": "pending" })));
+    assert_eq!(mark_value(&db), Some(serde_json::json!({ "kujira": "pending", "penguin": "pending" })));
+
+    let db = mem_db("pending_kujira");
+    let d = dirs("pending-kujira");
+    db::settings::set(&db, MARK_KEY, &serde_json::json!({ "kujira": "pending" })).unwrap();
+    let mut s = store::load(&db);
+    let out = install_at_start(&db, &d, true, &mut s);
+    assert_eq!(out[0], Outcome::AlreadyHandled);
+    assert!(matches!(out[1], Outcome::Added(_)));
+    // ペンギンは選ばない（新しく入れた人でも）
+    assert_eq!(s.skin.avatar, CHOICE_SKIN);
+    assert_eq!(names(&d), [PENGUIN_NAME]);
 }
 
 /// 作れたあと「入れた」の印を書けなかった：作業中の印が残り、次の起動で増えない。この起動の「選ぶ」は今までどおり
@@ -210,14 +343,14 @@ fn added_mark_unwritable_keeps_pending() {
     let d = dirs("noadded");
     block_mark(&db, "noadded", &["INSERT", "UPDATE"], "NEW.value LIKE '%\"added\"%'");
     let mut s = store::load(&db);
-    let Outcome::Added(id) = install_at_start(&db, &d, true, &mut s) else { panic!() };
+    let (id, _) = both_added(install_at_start(&db, &d, true, &mut s));
     assert_eq!(s.skin.avatar, format!("avatar:{id}"));
-    assert_eq!(mark_value(&db), Some(serde_json::json!({ "kujira": "pending" })));
+    assert_eq!(mark_value(&db), Some(serde_json::json!({ "kujira": "pending", "penguin": "pending" })));
     for fresh in [true, false] {
         let mut again = store::load(&db);
-        assert_eq!(install_at_start(&db, &d, fresh, &mut again), Outcome::AlreadyHandled);
+        assert_eq!(install_at_start(&db, &d, fresh, &mut again), HANDLED);
     }
-    assert_eq!(avatars::count(&d), 1);
+    assert_eq!(avatars::count(&d), 2);
 }
 
 /// 作れず、作業中の印も外せなかった：作業中のまま残り、もう試さない（入らない形が残るのは許す）。
@@ -229,19 +362,23 @@ fn failed_install_with_stuck_pending_is_not_retried() {
     fs::write(&d.avatars, b"not a folder").unwrap();
     // 外せたとき：ほかの名前は残る
     db::settings::set(&db, MARK_KEY, &serde_json::json!({ "other": "added" })).unwrap();
-    assert!(matches!(install_once(&db, &d), Outcome::Failed(_)));
+    assert!(install_once(&db, &d).iter().all(|o| matches!(o, Outcome::Failed(_))));
     assert_eq!(mark_value(&db), Some(serde_json::json!({ "other": "added" })));
-    // 外せないとき（キーを消すのを断る）
+    // 外せないとき（キーを消すのを断る）：くじらは印がくじらだけなのでキーごと消そうとして断られ、作業中のまま残る。
+    // ペンギンの印は、くじらの印が残っているので書き換え（UPDATE）で外せる
     db::settings::remove(&db, MARK_KEY).unwrap();
     block_mark(&db, "stuck", &["DELETE"], "1");
     let mut s = store::load(&db);
-    assert!(matches!(install_at_start(&db, &d, true, &mut s), Outcome::Failed(_)));
+    let out = install_at_start(&db, &d, true, &mut s);
+    assert!(out.iter().all(|o| matches!(o, Outcome::Failed(_))), "{out:?}");
     assert_eq!(mark_value(&db), Some(serde_json::json!({ "kujira": "pending" })));
     unblock_mark(&db, "stuck", &["DELETE"]);
     fs::remove_file(&d.avatars).unwrap();
     let mut s = store::load(&db);
-    assert_eq!(install_at_start(&db, &d, false, &mut s), Outcome::AlreadyHandled);
-    assert_eq!(avatars::count(&d), 0);
+    let out = install_at_start(&db, &d, false, &mut s);
+    assert_eq!(out[0], Outcome::AlreadyHandled);
+    assert!(matches!(out[1], Outcome::Added(_)));
+    assert_eq!(names(&d), [PENGUIN_NAME]);
 }
 
 /// 印が読めない形（手で書き換えたなど）なら、入れたことにする（二重に入れない側）。ほかの見本の名前は印を消さずに足せる
@@ -250,28 +387,32 @@ fn unreadable_mark_counts_as_handled() {
     let db = mem_db("mark");
     let d = dirs("mark");
     db::settings::set(&db, MARK_KEY, &serde_json::json!("yes")).unwrap();
-    assert_eq!(install_once(&db, &d), Outcome::AlreadyHandled);
+    assert_eq!(install_once(&db, &d), HANDLED);
     db::settings::set(&db, MARK_KEY, &serde_json::json!({ "other": "added" })).unwrap();
-    assert!(matches!(install_once(&db, &d), Outcome::Added(_)));
-    assert_eq!(mark_value(&db), Some(serde_json::json!({ "other": "added", "kujira": "added" })));
+    both_added(install_once(&db, &d));
+    assert_eq!(mark_value(&db), Some(serde_json::json!({ "other": "added", "kujira": "added", "penguin": "added" })));
 }
 
-/// 入れたくじらは、使う人が追加した立ち絵と同じに扱える（使う・変更・停止中を外す・出さない・削除）
+/// 入れた見本の立ち絵は、使う人が追加した立ち絵と同じに扱える（使う・変更・停止中を外す・出さない・削除）
 #[test]
-fn kujira_is_an_ordinary_avatar() {
+fn samples_are_ordinary_avatars() {
     let db = mem_db("ordinary");
     let d = dirs("ordinary");
-    let Outcome::Added(id) = install_once(&db, &d) else { panic!() };
-    let a = avatars::load(&d, &id).unwrap();
-    assert_eq!(a.name(), KUJIRA_NAME);
-    let sum = a.summary();
-    assert!(sum.has_stopped && !sum.animated && sum.broken.is_none());
-    // 絵はアプリに埋め込んだものをそのまま写す
-    let dir = d.avatars.join(&id);
-    assert_eq!(fs::read(dir.join("playing.png")).unwrap(), KUJIRA_PLAYING);
-    assert_eq!(fs::read(dir.join("stopped.png")).unwrap(), KUJIRA_STOPPED);
-    // 使う
-    assert_eq!(avatars::check_choice(&d, &format!("avatar:{id}"), VER).unwrap(), format!("avatar:{id}"));
+    let (id, pid) = both_added(install_once(&db, &d));
+    for (sample, id) in SAMPLES.iter().zip([&id, &pid]) {
+        let a = avatars::load(&d, id).unwrap();
+        assert_eq!(a.name(), sample.name);
+        let sum = a.summary();
+        assert!(sum.has_stopped && !sum.animated && sum.broken.is_none());
+        let c = a.character();
+        assert_eq!((c.playing.width, c.playing.height, c.stopped.width, c.stopped.height), (450, 950, 450, 950));
+        // 絵はアプリに埋め込んだものをそのまま写す
+        let dir = d.avatars.join(id);
+        assert_eq!(fs::read(dir.join("playing.png")).unwrap(), sample.playing);
+        assert_eq!(fs::read(dir.join("stopped.png")).unwrap(), sample.stopped);
+        // 使う
+        assert_eq!(avatars::check_choice(&d, &format!("avatar:{id}"), VER).unwrap(), format!("avatar:{id}"));
+    }
     // 変更：名前・停止中を外す
     let u = avatars::update(&d, &id, "くじら（青）", None, StoppedChange::Remove).unwrap();
     assert_eq!(u.name, "くじら（青）");
@@ -281,8 +422,9 @@ fn kujira_is_an_ordinary_avatar() {
     assert!(none.character.is_none());
     // 削除
     avatars::delete(&d, &id).unwrap();
+    avatars::delete(&d, &pid).unwrap();
     assert_eq!(avatars::count(&d), 0);
-    assert_eq!(install_once(&db, &d), Outcome::AlreadyHandled);
+    assert_eq!(install_once(&db, &d), HANDLED);
 }
 
 /// 設定のバックアップ（zip）：印は zip に入らず、読み込んでも増えない・消えない。読み込んだあとの起動でも入れ直さない
@@ -293,21 +435,22 @@ fn settings_zip_does_not_touch_the_mark() {
     let a = mem_db("zip_a");
     let da = dirs("zip-a");
     let mut sa = store::load(&a);
-    let Outcome::Added(_) = install_at_start(&a, &da, true, &mut sa) else { panic!() };
+    both_added(install_at_start(&a, &da, true, &mut sa));
     let (entries, _) = backup::export_entries(&a, &sa, &bg).unwrap();
     for e in &entries {
         let text = String::from_utf8_lossy(&e.data);
         assert!(!text.contains(MARK_KEY) && !text.contains("sampleAvatars"), "{}", e.name);
     }
-    // B：上げた人でくじらを消した（印はある・くじらは無い）→ A の zip を読み込んでも印は同じ・くじらは戻らない
+    // B：上げた人で見本を2つとも消した（印はある・立ち絵は無い）→ A の zip を読み込んでも印は同じ・戻らない
     let b = mem_db("zip_b");
     let db_ = dirs("zip-b");
-    let Outcome::Added(kb) = install_once(&b, &db_) else { panic!() };
+    let (kb, pb) = both_added(install_once(&b, &db_));
     avatars::delete(&db_, &kb).unwrap();
+    avatars::delete(&db_, &pb).unwrap();
     let mark_b = mark_value(&b);
     backup::import_entries(&b, &entries, &bg).unwrap();
     assert_eq!(mark_value(&b), mark_b);
-    assert_eq!(install_once(&b, &db_), Outcome::AlreadyHandled);
+    assert_eq!(install_once(&b, &db_), HANDLED);
     assert_eq!(avatars::count(&db_), 0);
     // C：まだ入れていない DB へ読み込んでも、印は付かない（読み込みは印を作らない。次の起動で上げた人として足す）
     let c = mem_db("zip_c");
@@ -336,6 +479,24 @@ fn fresh_install_is_told_by_the_library_db() {
     assert!(is_fresh_install(&b.join("missing-folder")));
     fs::write(b.join("library.db"), b"").unwrap();
     assert!(!is_fresh_install(&b));
+}
+
+/// 動作確認用：3.12.x から上げた人の形（くじらの印があり、立ち絵がまだ入っていない／入っている）をデータフォルダに作る。
+/// アプリを起動すると、上げた人としてペンギンだけが足される。`PL_SAMPLE_312=kept` ならくじらを入れた形、`deleted` なら消した形。
+/// 走らせ方：`PL_PLAYER_DATA_DIR=<プロジェクト内のフォルダ> PL_SAMPLE_312=kept cargo test --lib skins::sample::tests::seed_3_12_user -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn seed_3_12_user() {
+    let data = PathBuf::from(std::env::var("PL_PLAYER_DATA_DIR").expect("PL_PLAYER_DATA_DIR"));
+    let how = std::env::var("PL_SAMPLE_312").unwrap_or_else(|_| "kept".into());
+    fs::create_dir_all(&data).unwrap();
+    let db = Db::open(&data.join("library.db"), data.join("thumbs")).unwrap();
+    let d = Dirs::new(&data);
+    let Outcome::Added(id) = install_sample(&db, &d, &SAMPLES[0]) else { panic!("kujira was already handled here") };
+    if how == "deleted" {
+        avatars::delete(&d, &id).unwrap();
+    }
+    println!("3.12 user ({how}): mark {:?}, avatars {:?}", mark_value(&db), names(&d));
 }
 
 /// 見本のスキン（v3.11.0 から2つ）：samples\ の中のフォルダ・id・名前・フォルダの外から足すファイル（zip の中の名前, samples\ からの場所）。
@@ -393,9 +554,10 @@ fn check_sample_skin(bytes: &[u8], tag: &str, id: &str, name: &str) {
     assert!(insp.description.starts_with("スキン作りの見本。"), "{}", insp.description);
     assert!(insp.parts.appearance && insp.parts.application && insp.parts.character && !insp.parts.animated);
     assert_eq!(insp.min_app_version.as_deref(), Some(SKIN_MIN_APP_VER), "{id}");
-    // v3.11.0：全部入り。skin.json・ボタンのアイコン 42 枚（35 個の状態ごと。v3.12.0 で IconShufflePlay を足した）・ウィンドウとトレイ・立ち絵2枚
+    // v3.11.0：全部入り。skin.json・ボタンのアイコン 84 枚（35 個の状態ごと 42 × Dark・Light。v3.13.0 で分けた）・ウィンドウとトレイ・立ち絵2枚
     assert_eq!(insp.parts.icons, 35, "{id}");
-    assert_eq!(insp.file_count, 1 + 42 + 2 + 2, "{id}");
+    assert_eq!(insp.file_count, 1 + 84 + 2 + 2, "{id}");
+    assert!(insp.file_count <= crate::skins::limits::MAX_FILES, "{id}");
     // 両テーマの色が入っている（形の違う値なら inspect_bytes が断る）
     let a = insp.appearance.as_ref().unwrap();
     assert!(a.dark.as_ref().map(|t| !t.tokens.is_empty()).unwrap_or(false), "{id}: dark");
@@ -411,6 +573,8 @@ fn check_sample_skin(bytes: &[u8], tag: &str, id: &str, name: &str) {
         }
         let t = r.icons.get(n).and_then(|m| m.get(s)).unwrap_or_else(|| panic!("{id}: icon {n}/{s} is missing"));
         assert!(t.dark.is_some() && t.light.is_some(), "{id}: {n}/{s}");
+        // v3.13.0：Dark 用と Light 用は別の絵
+        assert_ne!(format!("{:?}", t.dark), format!("{:?}", t.light), "{id}: {n}/{s}");
     }
     assert_eq!(r.icons.values().map(|m| m.len()).sum::<usize>(), 42, "{id}");
     // ウィンドウとトレイのアイコンは、それぞれの絵（静止画で、正方形に整えられる）
@@ -431,10 +595,13 @@ fn sample_skin_imports() {
     for (dir, id, name, extra) in SAMPLE_SKINS {
         check_sample_skin(&sample_skin_zip(dir, extra), &format!("skin-{dir}"), id, name);
     }
-    // くじらの立ち絵は samples\kujira\ の1か所だけ（くもくじらのフォルダには置かない）。ペンギンの立ち絵はアプリに埋め込まない
+    // くじらの立ち絵は samples\kujira\ の1か所だけ（くもくじらのフォルダには置かない）。
+    // v3.13.0 からペンギンの立ち絵もアプリに埋め込む（スキンの見本「ペンギン」の立ち絵と同じファイル）
     assert!(!samples_root().join("kumokujira").join("character").exists());
-    let src = fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src").join("skins").join("sample.rs")).unwrap();
-    assert!(!src.contains("penguin"));
+    let pfiles = sample_skin_files("penguin", SAMPLE_SKINS[1].3);
+    assert!(pfiles.iter().any(|(n, r)| n == "character/playing.png" && r == "penguin/character/playing.png"));
+    assert_eq!(fs::read(samples_root().join("penguin").join("character").join("playing.png")).unwrap(), PENGUIN_PLAYING);
+    assert_eq!(fs::read(samples_root().join("penguin").join("character").join("stopped.png")).unwrap(), PENGUIN_STOPPED);
     // 埋め込んだくじらの絵が、くもくじらの zip の絵と同じ
     let files = sample_skin_files("kumokujira", SAMPLE_SKINS[0].3);
     assert!(files.iter().any(|(n, r)| n == "character/playing.png" && r == "kujira/playing.png"));

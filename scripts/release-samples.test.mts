@@ -1,4 +1,5 @@
-// 配布の zip に入れる「見本」フォルダ（scripts/release-samples.mts。v3.9.1。v3.11.0 で見本スキン2つとアイコンのフォルダ）を確かめる。
+// 配布の zip に入れる「見本」フォルダ（scripts/release-samples.mts。v3.9.1。v3.11.0 で見本スキン2つとアイコンのフォルダ。
+// v3.13.0 で見本スキンのアイコンを描き直し、Dark 用と Light 用に分けた）を確かめる。
 // 走らせ方（プロジェクトのフォルダで。依存は要らない。ビルドはしない）：
 //   node --test scripts/release-samples.test.mts
 // スキンの見本が今のアプリの取り込みに通り、アイコンが全部使われることは、Rust のテスト skins::sample::tests::sample_skin_imports が確かめる（同じ並び・同じファイル）
@@ -34,7 +35,7 @@ test("見本フォルダの中身：立ち絵の絵4枚・スキンの見本の 
   assert.equal(files.length, 4 + 2 + 44 * 2 + 1);
   assert.deepEqual(names.slice(0, 6), ["くじら_再生中.png", "くじら_停止中.png", "ペンギン_再生中.png", "ペンギン_停止中.png", "くもくじら.zip", "ペンギン.zip"]);
   assert.equal(names[names.length - 1], "README.md");
-  // くじらの絵は、アプリに埋め込む絵（samples\kujira\）と同じファイル。ペンギンは埋め込まない
+  // 立ち絵の絵は、アプリに埋め込む絵と同じファイル（くじらは samples\kujira\、v3.13.0 からペンギンも samples\penguin\character\ を埋め込む）
   assert.deepEqual(files[0].data, samples("kujira/playing.png"));
   assert.deepEqual(files[1].data, samples("kujira/stopped.png"));
   assert.deepEqual(files[2].data, samples("penguin/character/playing.png"));
@@ -42,7 +43,8 @@ test("見本フォルダの中身：立ち絵の絵4枚・スキンの見本の 
   const sampleRs = rust("skins/sample.rs");
   assert.ok(sampleRs.includes('include_bytes!("../../../samples/kujira/playing.png")'));
   assert.ok(sampleRs.includes('include_bytes!("../../../samples/kujira/stopped.png")'));
-  assert.ok(!sampleRs.includes("penguin"));
+  assert.ok(sampleRs.includes('include_bytes!("../../../samples/penguin/character/playing.png")'));
+  assert.ok(sampleRs.includes('include_bytes!("../../../samples/penguin/character/stopped.png")'));
   // くじらの立ち絵は samples\kujira\ の1か所だけ（くもくじらのフォルダに写しを置かない）
   assert.ok(!existsSync(join(project, "samples", "kumokujira", "character")));
   // アイコンのフォルダ：くじら・ペンギンそれぞれに、設定の「アイコン」の欄の枠と同じ 44 枚（v3.12.0 で「シャッフル再生.png」を足した）
@@ -79,11 +81,48 @@ test("アイコンのファイルの名前：枠の日本語の名前（状態�
       if (slot.name === "AppWindow") want = manifest.parts.application.window;
       else if (slot.name === "AppTray") want = manifest.parts.application.tray;
       else {
+        // v3.13.0：どの枠も Dark 用と Light 用に分けてある。アイコンのフォルダには skin.iconTheme のほう（縁を付けたほう）
         const v = manifest.parts.icons[slot.name];
-        want = typeof v === "string" ? v : v[slot.state];
+        const byState = slot.state === "default" ? v : v[slot.state];
+        assert.deepEqual(Object.keys(byState).sort(), ["dark", "light"], `${skin.dir} ${slot.name}/${slot.state}`);
+        want = byState[skin.iconTheme];
       }
       assert.equal(rel, `${skin.dir}/${want}`, `${skin.dir} ${slot.name}/${slot.state}`);
     }
+  }
+  // 縁を付けたほう：くもくじらは Light 用（濃い縁）、ペンギンは Dark 用（明るい縁）
+  assert.deepEqual(SAMPLE_SKINS.map((s) => [s.dir, s.iconTheme]), [["kumokujira", "light"], ["penguin", "dark"]]);
+});
+
+test("v3.13.0：見本スキンのアイコンは Dark 用と Light 用が別の絵で、縁を付けたほうは縁の色の画素が多い", () => {
+  for (const skin of SAMPLE_SKINS) {
+    const manifest = JSON.parse(samples(`${skin.dir}/skin.json`).toString("utf8"));
+    let pairs = 0;
+    for (const v of Object.values(manifest.parts.icons) as any[]) {
+      const list = "dark" in v ? [v] : Object.values(v);
+      for (const t of list as { dark: string; light: string }[]) {
+        assert.ok(t.dark.endsWith("-dark.png") && t.light.endsWith("-light.png"), `${skin.dir} ${t.dark}`);
+        assert.notDeepEqual(samples(`${skin.dir}/${t.dark}`), samples(`${skin.dir}/${t.light}`), `${skin.dir} ${t.dark}`);
+        pairs++;
+      }
+    }
+    // 35 個の状態ごと（42）
+    assert.equal(pairs, 42, skin.dir);
+  }
+});
+
+test("v3.13.0：見本スキンの中身（skin.json の文字・ファイルとフォルダの名前）に、絵を描いた AI の名前を書かない", () => {
+  const names = /gemini|gpt|openai|chatgpt|dall-?e|claude|midjourney|stable.?diffusion|flux|imagen|copilot|firefly/i;
+  for (const skin of SAMPLE_SKINS) {
+    const text = samples(`${skin.dir}/skin.json`).toString("utf8");
+    assert.ok(!names.test(text), `${skin.dir}/skin.json`);
+    for (const [name, rel] of skinFileList(project, skin)) {
+      assert.ok(!names.test(name) && !names.test(rel), rel);
+    }
+  }
+  for (const f of sampleFiles(project, "9.9.9")) {
+    assert.ok(!names.test(f.name), f.name);
+    if (f.name.endsWith(".md")) assert.ok(!names.test(f.data.toString("utf8")), f.name);
   }
 });
 
@@ -98,10 +137,17 @@ test("スキンの見本の zip：いちばん上に skin.json・残りは名前
     const rest = back.slice(1).map((e) => e.name);
     assert.deepEqual([...rest].sort(), rest);
     for (const [i, [, rel]] of list.entries()) assert.deepEqual(back[i].data, samples(rel), rel);
-    // 全部入り：skin.json・アイコン 42 枚（35 個の状態ごと。v3.12.0 で icons/IconShufflePlay.png を足した）・ウィンドウとトレイ・立ち絵2枚
-    assert.equal(back.length, 47, skin.zip);
-    assert.equal(rest.filter((n) => n.startsWith("icons/")).length, 42);
-    assert.ok(rest.includes("icons/IconShufflePlay.png"), skin.zip);
+    // 全部入り：skin.json・アイコン 84 枚（35 個の状態ごと 42 × Dark・Light。v3.13.0）・ウィンドウとトレイ・立ち絵2枚
+    assert.equal(back.length, 89, skin.zip);
+    assert.equal(rest.filter((n) => n.startsWith("icons/")).length, 84);
+    assert.ok(rest.includes("icons/IconShufflePlay-dark.png") && rest.includes("icons/IconShufflePlay-light.png"), skin.zip);
+    // 取り込みの数の上限（ファイル・フォルダも数えた項目。src-tauri\src\skins\mod.rs）に収まる。zip の中のフォルダは名前から数える
+    const mod = rust("skins/mod.rs");
+    const maxFiles = Number(/pub const MAX_FILES: usize = (\d+);/.exec(mod)![1]);
+    const maxEntries = Number(/pub const MAX_ENTRIES: usize = (\d+);/.exec(mod)![1]);
+    const dirs = new Set(back.flatMap((e) => e.name.split("/").slice(0, -1).map((_, i, a) => a.slice(0, i + 1).join("/"))));
+    assert.ok(back.length <= maxFiles, `${skin.zip} ${back.length} > ${maxFiles}`);
+    assert.ok(back.length + dirs.size <= maxEntries, `${skin.zip} ${back.length + dirs.size} > ${maxEntries}`);
     assert.deepEqual(rest.filter((n) => !n.startsWith("icons/")), ["app/tray.png", "app/window.png", "character/playing.png", "character/stopped.png"]);
     // skin.json が使うファイルと、zip の中のファイルが同じ（使っていない画像は取り込みで断られるため）
     const skinJson = JSON.parse(back[0].data.toString("utf8"));
@@ -117,9 +163,12 @@ test("スキンの見本の zip：いちばん上に skin.json・残りは名前
     assert.equal(skinJson.name, skin.name);
     assert.ok(skinJson.description.startsWith("スキン作りの見本。"), skinJson.description);
     assert.equal(Object.keys(skinJson.parts.icons).length, 35);
-    assert.equal(skinJson.parts.icons.IconShufflePlay, "icons/IconShufflePlay.png");
+    assert.deepEqual(skinJson.parts.icons.IconShufflePlay, { dark: "icons/IconShufflePlay-dark.png", light: "icons/IconShufflePlay-light.png" });
     assert.equal(skinJson.minAppVersion, "3.12.0");
-    assert.ok(skinJson.description.includes("ボタンのアイコン全部（35 種類）"), skinJson.description);
+    assert.ok(skinJson.description.includes("ボタンのアイコン全部（35 種類。Dark 用と Light 用）"), skinJson.description);
+    // 説明は 300 文字まで（取り込みの決まり）。絵の出どころを書く
+    assert.ok([...skinJson.description].length <= 300, skinJson.description);
+    assert.ok(skinJson.description.includes("アイコンは AI で描いた絵を元にしたもの"), skinJson.description);
     assert.deepEqual(skinJson.parts.application, { window: "app/window.png", tray: "app/tray.png" });
     assert.deepEqual(skinJson.parts.character.states, { playing: "character/playing.png", stopped: "character/stopped.png" });
     // Rust のテスト（取り込みに通す側）が同じ決まり（フォルダ・id・名前・足すファイル）で組む
@@ -148,8 +197,8 @@ test("配る絵に、作った PC・ソフト・日時を書ける塊が無い�
     ...SAMPLE_SKINS.flatMap((skin) => iconFiles(project, skin).map(([, r]) => r)),
   ]);
   const pngs = [...rels].filter((r) => r.endsWith(".png"));
-  // くじら2枚・くもくじらのフォルダ 44 枚（アイコン 42・アプリ 2。立ち絵はくじらの2枚）・ペンギンのフォルダ 46 枚
-  assert.equal(pngs.length, 2 + 44 + 46);
+  // くじら2枚・くもくじらのフォルダ 86 枚（アイコン 84・アプリ 2。立ち絵はくじらの2枚）・ペンギンのフォルダ 88 枚（立ち絵2枚も）
+  assert.equal(pngs.length, 2 + 86 + 88);
   for (const rel of pngs) {
     const chunks = pngChunks(samples(rel));
     assert.deepEqual(pngMetadataChunks(samples(rel)), [], rel);
@@ -221,7 +270,7 @@ test("スキンの見本の zip の項目の日時は、どれも固定の 1980-
   for (const skin of SAMPLE_SKINS) {
     const zip = a.find((f) => f.name === skin.zip)!.data;
     const times = zipTimes(zip);
-    assert.equal(times.length, 47); // skin.json・アイコン 42 枚・ウィンドウとトレイ・立ち絵2枚
+    assert.equal(times.length, 89); // skin.json・アイコン 84 枚・ウィンドウとトレイ・立ち絵2枚
     // 時刻 0（00:00:00）・日付 0x21（1980 年 1 月 1 日。MS-DOS の形が表せるいちばん古い日）。Rust のテストの zip（testkit）も同じ値
     assert.deepEqual([...new Set(times.map((t) => `${t.date}/${t.time}`))], ["33/0"], skin.zip);
     assert.deepEqual(b.find((f) => f.name === skin.zip)!.data, zip, `${skin.zip} is reproducible`);

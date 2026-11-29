@@ -89,7 +89,8 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         }
     };
     let mut settings = settings::store::load(&db);
-    // v3.9.1：見本の立ち絵「くじら」を一度だけ入れる（新しく入れた人は、使う立ち絵にも選ぶ）。画面が最初に描く前（AppState に置く前）
+    // v3.9.1：見本の立ち絵「くじら」を一度だけ入れる（新しく入れた人は、使う立ち絵にも選ぶ）。v3.13.0 から「ペンギン」も一度だけ入れる（選ばない）。
+    // 画面が最初に描く前（AppState に置く前）
     skins::sample::install_at_start(&db, &skins::Dirs::new(&data_dir), fresh_install, &mut settings);
     let controller = playback::Controller::new(db.clone());
     controller.add_listener(Arc::new(UiEmitter(handle.clone())));
