@@ -29,6 +29,30 @@
 //! - FORMAT_VERSION は上げない（3.8.0 の outputs.json と同じ。3.13.1 までの版は `wanted` で知らない名前を読まないので、
 //!   立ち絵と印のほかは今までどおり読める）
 //!
+//! v3.15.0：
+//! - 取り込んだスキンを全部入れる（`skins/index.json` と、スキン1つずつ「書き出す…」と同じ zip `skins/<id>.zip`。`derived\` は入れない。
+//!   形と確かめは `skins::package::backup`）。目録のある zip を読み込むと、この PC のスキンを全部消して zip のスキンだけにし（作者の決定：置き換え）、
+//!   使うスキンを zip を書き出したときに当てていたスキン（`settings.json` の `skin.activeSkinId`）にする。そのスキンが zip に無ければ既定の見た目。
+//!   zip のスキンは、スキンの取り込みと同じ確かめ（`package::inspect_bytes`）を全部通し、1つでも落ちたら zip 全体を断る。目録の無い zip
+//!   （3.14.0 まで）では、この PC のスキンにも使うスキンの選択にも触らない
+//! - 手で入れたアイコンの画像も入れる（`icons/index.json` と `icons/<名前>/<状態>.<形式>`。`skins::icons::backup`）。目録のある zip を読み込むと、
+//!   この PC の手のアイコンを全部 zip のものに置き換える（選択 `skin.icons` も目録のとおり）。確かめは手で入れるときと同じ。目録の無い zip では
+//!   今までどおり選択だけ
+//! - 曲ごとの歌詞のデータ（手動・外部の歌詞と時刻の補正。DB の `lyrics_sources`・`track_lyrics_settings`）を、曲のパスで `lyrics.json` に入れる。
+//!   読み込むと、この PC のライブラリにある同じパスの曲に入れ、zip に歌詞がある曲は、その曲の歌詞（手動・外部・補正）を丸ごと zip のものにする
+//!   （作者の決定。手動の歌詞が消えることもあり、読み込む前の確認に書いてある。検査 1 回目 P1）。zip に歌詞の無い曲は
+//!   この PC の歌詞のまま。無かった曲は数えて知らせる。原文は歌詞の取り込みと同じ確かめ（改行をそろえる・1MiB まで・中身があること）と、
+//!   補正の上限（±10 分）を通し、外れたら zip 全体を断る（`SettingsLyricsInvalid`）。ネットで見つからなかった曲の覚え（`lyrics_fetch_misses`）は
+//!   入れない（歌詞ではなく、この PC から送った問い合わせの覚え。別の PC では聞き直してよい）
+//! - スキンの zip を「読み込む…」で開いたら、専用の種別（`SettingsZipIsSkin`）で断る（前は「この形式には対応していません」だけだった）。
+//!   逆向き（設定の zip をスキンの取り込みで開いた）は `is_backup_zip` を見て、スキンの側が `SkinZipIsSettings` で断る
+//! - 検査 1 回目の直し：スキンは 30 個まで（読み込み・書き出しとも。`skins::package::backup::MAX_SKINS`）。書き出しで置き場所
+//!   （`skins\`・`icons\`・`avatars\`）がリンク・読めないときは、その欄の目録を置かない（「0 個」で読み込んだ PC のものを消さない。報告で知らせる）。
+//!   読み込みの失敗のあと、入れ替えを戻せなかったものがあれば `SettingsRollbackFailed` で知らせる（`Swaps::rollback_after`）
+//! - FORMAT_VERSION は上げない（1 のまま）。3.14.0 までの版は、manifest の版が 1 より大きい zip を丸ごと断る（`import_entries` の頭）ので、
+//!   上げると古い版ではテーマもプレイリストも何も入らなくなる。上げなければ、古い版は `wanted` で知らない名前（`skins/…`・`icons/…`・
+//!   `lyrics.json`）の中身を読まず、ほかの設定は今までどおり入る（3.8.0・3.14.0 と同じ判断）。新しい項目は、それぞれの目印の有る無しで見分ける
+//!
 //! 読み込みで書く順番（v3.14.0）：全部を確かめる → 立ち絵を一時の場所に書いて確かめてから `avatars\` を入れ替える（前のものは退けて残す）
 //! → 背景・DB・設定を書く → 書けたら退けた前の立ち絵を手放す（呼び出し側が画面の立ち絵を当て直してから消す）。
 //! DB・設定の書き込みが失敗したら、立ち絵の入れ替えを戻す（前の立ち絵に戻る）。立ち絵の入れ替えを先にするのは、入れ替えが
@@ -44,14 +68,23 @@ use super::store::{self, AppSettings};
 use super::zip;
 use crate::db::{self, Db};
 use crate::error::{AppError, AppResult, ErrorKind};
+use crate::lyrics::{lrc, service::MAX_DELAY_MS};
+use crate::settings::swap::Replaced;
 use crate::skins::avatars::backup as avatar_zip;
 use crate::skins::avatars::backup::ReplacedAvatars;
+use crate::skins::icons::backup as icon_zip;
+use crate::skins::names::BUILTIN_ID;
+use crate::skins::package::backup as skin_zip;
 use crate::skins::Dirs;
 use crate::library::{artwork, import};
 use crate::platform::windows::localpath;
 use crate::playback::outputs::{OutputsDoc, OUTPUTS_KEY};
 
+/// 上げない（3.14.0 までの版が zip 全体を断るようになるため。モジュールの頭の v3.15.0）
 const FORMAT_VERSION: u32 = 1;
+
+/// スキンの確かめに渡すアプリの版（skin.json の `minAppVersion` の警告にだけ使う。tauri.conf.json の版と同じ）
+const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -86,6 +119,22 @@ struct TagEditOut {
 /// v3.14.0：手で直した印の JSON の名前
 const TAG_EDITS: &str = "tag_edits.json";
 
+/// v3.15.0：曲ごとの歌詞のデータ（`lyrics.json` の1行）。原文は保存してある形のまま（読み込むときに確かめ直し、形式も読み解き直す）
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LyricsOut {
+    path: String,
+    /// 手動の歌詞（無ければ null）
+    manual: Option<String>,
+    /// 外部（受け渡しフォルダ・ネット）の歌詞（無ければ null）
+    external: Option<String>,
+    /// 曲ごとの時刻補正（ms）
+    delay_ms: i64,
+}
+
+/// v3.15.0：歌詞の JSON の名前
+const LYRICS: &str = "lyrics.json";
+
 #[derive(Debug, Clone, Serialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct BackupReport {
@@ -113,6 +162,31 @@ pub struct BackupReport {
     pub tag_edits: usize,
     /// v3.14.0：読み込み：印のうち、この PC のライブラリに無かった曲の数
     pub tag_edits_missing: usize,
+    /// v3.15.0：スキンの数（書き出し：zip に入れた数。読み込み：zip から入れた数。置き換えなかったときは 0）
+    pub skins: usize,
+    /// v3.15.0：読み込み：zip にスキンの欄（目録）があり、この PC のスキンを zip のものに置き換えた
+    pub skins_replaced: bool,
+    /// v3.15.0：書き出し：読めない・スキンの zip の大きさ（25MB）に収まらないので入れなかったスキンの数
+    pub skins_skipped: usize,
+    /// v3.15.0：読み込み：書き出したときに当てていたスキンが zip に無かったので、既定の見た目にした
+    pub skin_active_missing: bool,
+    /// v3.15.0：手で入れたアイコンの数（書き出し：画像を入れた枠の数。読み込み：zip から入れた数。置き換えなかったときは 0）
+    pub icons: usize,
+    /// v3.15.0：読み込み：zip にアイコンの画像の欄（目録）があり、この PC の手のアイコンを zip のものに置き換えた
+    pub icons_replaced: bool,
+    /// v3.15.0：書き出し：画像が無い・読めないので入れなかった枠の数
+    pub icons_skipped: usize,
+    /// v3.15.0：歌詞（書き出し：入れた曲の数。読み込み：この PC のライブラリにあって入れた曲の数）
+    pub lyrics: usize,
+    /// v3.15.0：読み込み：歌詞のうち、この PC のライブラリに無かった曲の数
+    pub lyrics_missing: usize,
+    /// v3.15.0：書き出し：歌詞の決まり（1MiB まで・中身があること）に合わないので原文を入れなかった曲の数
+    pub lyrics_skipped: usize,
+    /// v3.15.0（検査 1 回目 N2）：書き出し：置き場所（`skins\`・`icons\`・`avatars\`）がリンク・読めないので、その欄（目録）を入れなかった。
+    /// 「0 個」の目録を置くと、読み込んだ PC のものが全部消えるため（この zip を読み込んでも、その欄はその PC のまま）
+    pub skins_unreadable: bool,
+    pub icons_unreadable: bool,
+    pub avatars_unreadable: bool,
 }
 
 /// 読み込みの結果（v3.8.0：出力先の設定を足した。`import` は 3.7.0 までと同じ3つを返す）
@@ -124,11 +198,16 @@ pub struct Imported {
     pub outputs: Option<OutputsDoc>,
     /// v3.14.0：立ち絵を置き換えたときの、退けた前の立ち絵。手放すと消える（呼び出し側は画面の立ち絵を当て直してから手放す）
     pub replaced_avatars: Option<ReplacedAvatars>,
+    /// v3.15.0：スキンを置き換えたときの、退けた前のスキン（立ち絵と同じく、画面が当て直してから手放す）
+    pub replaced_skins: Option<Replaced>,
+    /// v3.15.0：手で入れたアイコンを置き換えたときの、退けた前のアイコン（同じ）
+    pub replaced_icons: Option<Replaced>,
 }
 
 /// 書き出し。`bg_dir` はデータフォルダの背景の置き場（v3.1.1：そこにある背景だけを zip に入れる）。
-/// `dirs` は着せ替えの置き場所（v3.14.0：登録した立ち絵を入れる）。
-/// v3.14.0：この版の読み込みの上限に収まらない zip は書かない（ファイルを作る前に `SettingsTooLarge` で断る）
+/// `dirs` は着せ替えの置き場所（v3.14.0：登録した立ち絵を入れる。v3.15.0：スキンと手で入れたアイコンの画像も）。
+/// v3.14.0：この版の読み込みの上限に収まらない zip は書かない（ファイルを作る前に `SettingsTooLarge` で断る）。
+/// v3.15.0：**手で入れたアイコンの鍵（`skins::icons::files_lock`）を持って呼ぶ**（`settings` もその鍵の中で読む。入れる・外すと行き違わない）
 pub fn export(db: &Db, settings: &AppSettings, bg_dir: &Path, dirs: &Dirs, dest: &Path) -> AppResult<BackupReport> {
     let (entries, report) = export_entries(db, settings, bg_dir, dirs)?;
     check_fits(&entries, zip::MAX_ZIP_BYTES, zip::MAX_ENTRIES)?;
@@ -222,24 +301,175 @@ pub(crate) fn export_entries(db: &Db, settings: &AppSettings, bg_dir: &Path, dir
     let marks: Vec<TagEditOut> = db::tracks::manual_edits_by_path(db)?.into_iter().map(|(path, fields)| TagEditOut { path, fields }).collect();
     report.tag_edits = marks.len();
     entries.push(zip::Entry { name: TAG_EDITS.into(), data: serde_json::to_vec_pretty(&marks)? });
+    // v3.15.0：歌詞（曲のパスごと。0 曲でも置く）。読み込みと同じ確かめに通らない原文は入れずに数える（読み込みで zip 全体が断られないように）
+    let (rows, skipped) = lyrics_rows(db)?;
+    report.lyrics = rows.len();
+    report.lyrics_skipped = skipped;
+    entries.push(zip::Entry { name: LYRICS.into(), data: serde_json::to_vec_pretty(&rows)? });
+    // v3.15.0：手で入れたアイコンの画像（目録は 0 個でも置く）。入れた枠は設定の値（呼び出し側がアイコンの鍵の中で読んだもの）
+    let budget = zip::MAX_ZIP_BYTES.saturating_sub(zip::written_size(&entries));
+    let ic = icon_zip::export_entries(dirs, &settings.skin.icons, budget)?;
+    report.icons = ic.count;
+    report.icons_skipped = ic.skipped;
+    report.icons_unreadable = ic.unreadable;
+    entries.extend(ic.entries);
+    // v3.15.0：取り込んだスキン（目録は 0 個でも置く。1つずつ「書き出す…」と同じ zip）。当てているスキンは settings.json の skin.activeSkinId
+    let budget = zip::MAX_ZIP_BYTES.saturating_sub(zip::written_size(&entries));
+    let sk = skin_zip::export_entries(dirs, budget, APP_VERSION)?;
+    report.skins = sk.count;
+    report.skins_skipped = sk.skipped;
+    report.skins_unreadable = sk.unreadable;
+    entries.extend(sk.entries);
     // v3.14.0：登録した立ち絵（目録は 0 体でも置く）。ほかの項目を入れたあとの残りの大きさを、画像を読む前に当てる
     let budget = zip::MAX_ZIP_BYTES.saturating_sub(zip::written_size(&entries));
     let av = avatar_zip::export_entries(dirs, budget)?;
     report.avatars = av.count;
     report.avatars_skipped = av.skipped;
+    report.avatars_unreadable = av.unreadable;
     entries.extend(av.entries);
+    // 検査 2 回目 N2'：置き場所を読めなかった欄は、settings.json の選択の項目も外す（空にはしない。空だと「全部外す」になる）。
+    // 項目の無い zip は 3.10.0・3.8.1 までと同じく、読み込んでもその PC の選択を変えない（選択だけが替わると、手のアイコンは読み込みのあとの
+    // `icons::remove_unused` で、その PC の画像まで消えた）。スキンは目録が無ければ使うスキンの選択を読まないので、外す項目は無い
+    let drop_fields: Vec<&str> = [(report.icons_unreadable, "icons"), (report.avatars_unreadable, "avatar")]
+        .into_iter()
+        .filter_map(|(cut, f)| cut.then_some(f))
+        .collect();
+    if !drop_fields.is_empty() {
+        let e = entries.iter_mut().find(|e| e.name == "settings.json").expect("settings.json is always written");
+        let mut v: serde_json::Value = serde_json::from_slice(&e.data)?;
+        if let Some(skin) = v.get_mut("skin").and_then(|s| s.as_object_mut()) {
+            for f in &drop_fields {
+                skin.remove(*f);
+            }
+        }
+        e.data = serde_json::to_vec_pretty(&v)?;
+    }
     Ok((entries, report))
+}
+
+/// 検査 2 回目 N3'：設定の書き出し・読み込みで断ったとき、画面へ返す前に詳しいところ（英語の内部の文・zip の中の名前・DB の文）を外す種別。
+/// 画面には種別の文（`src\messages\ja.ts`）だけを出し、詳しいところはログに残す（手で入れるアイコンの `icons::for_screen` と同じ考え）。
+/// v3.15.0 で足した種別だけ。3.14.0 からの種別（`SettingsAvatarsInvalid`・`SettingsAvatarsFolder`・`SettingsTooLarge`）と、それより前の種別は、
+/// 3.14.0 までと同じく詳しいところを出す（作者が見てきた出方を変えない）
+pub(crate) const QUIET_KINDS: [ErrorKind; 7] = [
+    ErrorKind::SettingsSkinsInvalid,
+    ErrorKind::SettingsSkinsFolder,
+    ErrorKind::SettingsIconsInvalid,
+    ErrorKind::SettingsIconsFolder,
+    ErrorKind::SettingsLyricsInvalid,
+    ErrorKind::SettingsTooManySkins,
+    ErrorKind::SettingsRollbackFailed,
+];
+
+/// 窓口から画面へ返す前に通す（`QUIET_KINDS` なら詳しいところをログへ移して空にする。ほかはそのまま）
+pub fn for_screen(e: AppError) -> AppError {
+    if QUIET_KINDS.contains(&e.kind) {
+        tracing::warn!("settings backup refused: {:?} {}", e.kind, e.detail);
+        return AppError::new(e.kind, String::new());
+    }
+    e
 }
 
 /// 設定 zip から取り出す名前（ほかの名前は中身を写さない。v3.1.1）
 fn wanted(name: &str) -> bool {
     matches!(
         name,
-        "manifest.json" | "settings.json" | "playlists.json" | "favorites.json" | "library.json" | "outputs.json" | TAG_EDITS
+        "manifest.json" | "settings.json" | "playlists.json" | "favorites.json" | "library.json" | "outputs.json" | TAG_EDITS | LYRICS
     )
         || name.starts_with("background/")
         // v3.14.0：立ち絵の目録と画像（確かめは skins::avatars::backup::plan_import。目録の指さない名前があれば断る）
         || name.starts_with(avatar_zip::PREFIX)
+        // v3.15.0：スキンと手で入れたアイコンの目録と中身（確かめは skins::package::backup・skins::icons::backup の plan_import。目録の指さない名前があれば断る）
+        || name.starts_with(skin_zip::PREFIX)
+        || name.starts_with(icon_zip::PREFIX)
+}
+
+/// v3.15.0：歌詞の原文を、歌詞の取り込みと同じ決まりで確かめる（BOM を外して改行を LF に・1MiB まで・中身があること）。
+/// 通れば（保存する原文, 形式 "timed"・"plain"）
+fn checked_lyrics(raw: &str) -> Result<(String, String), &'static str> {
+    let text = lrc::normalize(raw);
+    if text.len() > lrc::MAX_TEXT_BYTES {
+        return Err("larger than 1 MiB");
+    }
+    let parsed = lrc::parse(&text);
+    if !parsed.has_content() {
+        return Err("empty");
+    }
+    Ok((text, parsed.format.as_str().to_string()))
+}
+
+/// v3.15.0：書き出す歌詞の行と、決まりに合わないので原文を入れなかった曲の数（DB には決まりを通ったものだけが入るはずだが、
+/// 前の版のデータが残っていても、読み込みで zip 全体が断られないように同じ確かめで落とす）
+fn lyrics_rows(db: &Db) -> AppResult<(Vec<LyricsOut>, usize)> {
+    let mut out = vec![];
+    let mut skipped = 0;
+    for r in db::lyrics::export_by_path(db)? {
+        let keep = |t: Option<String>, bad: &mut bool| -> Option<String> {
+            let t = t?;
+            match checked_lyrics(&t) {
+                Ok((text, _)) => Some(text),
+                Err(why) => {
+                    tracing::warn!("settings export: lyrics were not exported ({why})");
+                    *bad = true;
+                    None
+                }
+            }
+        };
+        let mut bad = false;
+        let manual = keep(r.manual, &mut bad);
+        let external = keep(r.external, &mut bad);
+        let delay_ms = if r.delay_ms.abs() <= MAX_DELAY_MS { r.delay_ms } else { 0 };
+        if bad {
+            skipped += 1;
+        }
+        if manual.is_none() && external.is_none() && delay_ms == 0 {
+            continue;
+        }
+        out.push(LyricsOut { path: r.path, manual, external, delay_ms });
+    }
+    Ok((out, skipped))
+}
+
+/// v3.15.0：lyrics.json を読んで確かめる（無ければ None）。原文が決まりに合わない・補正が ±10 分の外・同じ曲が2つ・JSON が壊れていれば、
+/// zip 全体を断る（`SettingsLyricsInvalid`）
+fn lyrics_entry(entries: &[zip::Entry]) -> AppResult<Option<Vec<db::lyrics::ImportLyrics>>> {
+    let bad = |why: String| AppError::new(ErrorKind::SettingsLyricsInvalid, format!("{LYRICS}: {why}"));
+    let Some(e) = entries.iter().find(|e| e.name == LYRICS) else { return Ok(None) };
+    let rows: Vec<LyricsOut> = serde_json::from_slice(&e.data).map_err(|err| bad(format!("broken: {err}")))?;
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::with_capacity(rows.len());
+    for (i, r) in rows.into_iter().enumerate() {
+        if !seen.insert(r.path.clone()) {
+            return Err(bad(format!("row {i}: the same track twice")));
+        }
+        if r.delay_ms.abs() > MAX_DELAY_MS {
+            return Err(bad(format!("row {i}: delay {} ms is out of range", r.delay_ms)));
+        }
+        let check = |t: Option<String>, what: &str| -> AppResult<Option<(String, String)>> {
+            t.map(|t| checked_lyrics(&t).map_err(|why| bad(format!("row {i}: {what} lyrics: {why}")))).transpose()
+        };
+        let manual = check(r.manual, "manual")?;
+        let external = check(r.external, "external")?;
+        out.push(db::lyrics::ImportLyrics { path: r.path, manual, external, delay_ms: r.delay_ms });
+    }
+    Ok(Some(out))
+}
+
+/// v3.15.0：設定のバックアップの目印（`manifest.json` が設定の形で読める）がある zip か。スキンの取り込みが、設定の zip を選んだと
+/// 知らせるために使う（ほかの道具で作り直して圧縮された zip でも見分けられるよう、スキンの取り込みと同じ読み方 `scan`・`extract` で読む）
+pub fn is_backup_zip(bytes: &[u8]) -> bool {
+    let Ok(all) = zip::scan(bytes, zip::MAX_ENTRIES) else { return false };
+    let Some(e) = all.iter().find(|e| e.raw_name == b"manifest.json") else { return false };
+    zip::extract(bytes, e, 64 * 1024).ok().map(|d| serde_json::from_slice::<Manifest>(&d).is_ok()).unwrap_or(false)
+}
+
+/// v3.15.0：スキンの zip に見えるか（`skin.json` がいちばん上か、ただ1つのフォルダの中にある）。設定の読み込みで、設定の目印が無いときだけ見る
+fn looks_like_skin_zip(bytes: &[u8]) -> bool {
+    let Ok(all) = zip::scan(bytes, crate::skins::limits::MAX_SCANNED_ENTRIES) else { return false };
+    all.iter().any(|e| {
+        let n = crate::skins::names::zip_name(&e.raw_name, e.utf8_name);
+        n.as_ref() == b"skin.json" || n.strip_suffix(b"/skin.json").map(|d| !d.is_empty() && !d.contains(&b'/')).unwrap_or(false)
+    })
 }
 
 fn broken(name: &str, e: impl std::fmt::Display) -> AppError {
@@ -303,9 +533,21 @@ pub fn import_full(db: &Db, src: &Path, bg_dir: &Path, dirs: &Dirs) -> AppResult
 }
 
 fn import_full_inner(db: &Db, src: &Path, bg_dir: &Path, dirs: &Dirs) -> AppResult<Imported> {
-    let mut f = fs::File::open(src).map_err(|e| AppError::from_io(&e, src))?;
-    let entries = zip::read(&mut f, &wanted)
-        .map_err(|e| AppError::new(ErrorKind::UnsupportedFormat, format!("{}: {e}", src.display())))?;
+    use std::io::Read;
+    let f = fs::File::open(src).map_err(|e| AppError::from_io(&e, src))?;
+    let mut bytes = Vec::new();
+    f.take(zip::MAX_ZIP_BYTES + 1).read_to_end(&mut bytes).map_err(|e| AppError::from_io(&e, src))?;
+    let entries = match zip::read_bytes(&bytes, &wanted) {
+        Ok(e) => e,
+        // v3.15.0：スキンの zip（エクスプローラーで圧縮したものなど）を選んだときは、何が起きたかが分かる種別で断る
+        Err(_) if looks_like_skin_zip(&bytes) => return Err(AppError::new(ErrorKind::SettingsZipIsSkin, String::new())),
+        Err(e) => return Err(AppError::new(ErrorKind::UnsupportedFormat, format!("{}: {e}", src.display()))),
+    };
+    // v3.15.0：設定の目印（manifest.json）が無く、スキンの zip に見える（アプリが書き出したスキンの zip は無圧縮なので、読むだけなら読める）
+    if !entries.iter().any(|e| e.name == "manifest.json") && looks_like_skin_zip(&bytes) {
+        return Err(AppError::new(ErrorKind::SettingsZipIsSkin, String::new()));
+    }
+    drop(bytes);
     import_entries(db, &entries, bg_dir, dirs)
 }
 
@@ -353,29 +595,117 @@ pub(crate) fn import_entries(db: &Db, entries: &[zip::Entry], bg_dir: &Path, dir
     };
     // v3.14.0：手で直した印と立ち絵も、何かを書く前に全部確かめる（立ち絵は画像を最後まで復号する。1体でも落ちれば zip 全体を断る）
     let tag_edits = tag_edits_entry(entries)?;
+    // v3.15.0：歌詞（原文の決まり・補正の範囲）・スキンの目録・手で入れたアイコン（画像を最後まで復号する）も、何かを書く前に確かめる。
+    // スキンの中身（画像の復号）は、スキンの取り込みと同じ関数で、一時の場所に書きながら確かめる（`skin_zip::replace_all`。落ちれば何も変えていない）
+    let lyrics = lyrics_entry(entries)?;
+    let planned_skins = skin_zip::plan_import(entries)?;
+    let planned_icons = icon_zip::plan_import(entries)?;
     let planned = avatar_zip::plan_import(entries)?;
+    if planned_skins.is_some() {
+        skin_zip::check_target(dirs)?;
+    }
+    if planned_icons.is_some() {
+        icon_zip::check_target(dirs)?;
+    }
     if planned.is_some() {
         avatar_zip::check_target(dirs)?;
     }
-    // v3.14.0：立ち絵を入れ替える（ここが最初に書く段。失敗すれば何も変わっていない）。このあとの段が失敗したら入れ替えを戻す
-    let replaced = match &planned {
-        Some(p) => Some(avatar_zip::replace_all(dirs, p)?),
-        None => None,
-    };
-    let rest = write_rest(db, entries, bg_dir, Parsed { settings, zip_avatar, zip_colors, zip_icons, folders, favs, pls, tag_edits });
+    // v3.15.0：使うスキンは、zip を書き出したときに当てていたスキン（zip に入っていれば）。入っていなければ既定の見た目（知らせる）
+    let zip_active = planned_skins.as_ref().map(|p| {
+        let id = settings.skin.active_skin_id.clone();
+        if id == BUILTIN_ID || p.contains(&id) {
+            (id, false)
+        } else {
+            (BUILTIN_ID.to_string(), true)
+        }
+    });
+    // 入れ替える（スキン → 手で入れたアイコン → 立ち絵。ここが最初に書く段。スキンは取り込みと同じ確かめに落ちれば、まだ何も入れ替えていない）。
+    // 途中で失敗したら、それまでの入れ替えを戻す。このあとの段が失敗しても、全部戻す
+    let mut swaps = Swaps::default();
+    if let Err(e) = swaps.run(dirs, planned_skins.as_ref(), planned_icons.as_ref(), planned.as_ref()) {
+        return Err(swaps.rollback_after(e));
+    }
+    let zip_icon_set = planned_icons.as_ref().map(|p| p.icons());
+    let rest = write_rest(
+        db,
+        entries,
+        bg_dir,
+        Parsed { settings, zip_avatar, zip_colors, zip_icons, zip_icon_set, zip_active, folders, favs, pls, tag_edits, lyrics },
+    );
     match rest {
         Ok((settings, mut report, folder_list)) => {
             report.outputs = outputs.is_some();
             report.avatars_replaced = planned.is_some();
             report.avatars = planned.as_ref().map(|p| p.len()).unwrap_or(0);
-            Ok(Imported { settings, report, folders: folder_list, outputs, replaced_avatars: replaced })
+            report.skins_replaced = planned_skins.is_some();
+            report.skins = planned_skins.as_ref().map(|p| p.len()).unwrap_or(0);
+            report.icons_replaced = planned_icons.is_some();
+            report.icons = planned_icons.as_ref().map(|p| p.len()).unwrap_or(0);
+            Ok(Imported {
+                settings,
+                report,
+                folders: folder_list,
+                outputs,
+                replaced_avatars: swaps.avatars.take(),
+                replaced_skins: swaps.skins.take(),
+                replaced_icons: swaps.icons.take(),
+            })
         }
-        Err(e) => {
-            if let Some(r) = replaced {
-                r.rollback();
+        Err(e) => Err(swaps.rollback_after(e)),
+    }
+}
+
+/// v3.15.0：読み込みで入れ替えたフォルダ（戻すときは入れ替えた逆の順に戻す）
+#[derive(Default)]
+struct Swaps {
+    skins: Option<Replaced>,
+    icons: Option<Replaced>,
+    avatars: Option<ReplacedAvatars>,
+}
+
+impl Swaps {
+    fn run(
+        &mut self,
+        dirs: &Dirs,
+        skins: Option<&skin_zip::Planned>,
+        icons: Option<&icon_zip::Planned>,
+        avatars: Option<&avatar_zip::Planned>,
+    ) -> AppResult<()> {
+        if let Some(p) = skins {
+            self.skins = Some(skin_zip::replace_all(dirs, p, APP_VERSION)?);
+        }
+        if let Some(p) = icons {
+            self.icons = Some(icon_zip::replace_all(dirs, p)?);
+        }
+        if let Some(p) = avatars {
+            self.avatars = Some(avatar_zip::replace_all(dirs, p)?);
+        }
+        Ok(())
+    }
+
+    /// 入れ替えたものを逆の順に全部戻す。戻せなかったものの名前を返す
+    fn rollback(&mut self) -> Vec<&'static str> {
+        let mut failed = vec![];
+        for (label, r) in [("avatars", self.avatars.take()), ("manual icons", self.icons.take()), ("skins", self.skins.take())] {
+            if let Some(r) = r {
+                if !r.rollback() {
+                    failed.push(label);
+                }
             }
-            Err(e)
         }
+        failed
+    }
+
+    /// 失敗した読み込みの後始末（検査 1 回目 N3）。全部戻せたら元のエラーのまま。戻せなかったものがあれば、混ざった形が残っていることを
+    /// 画面の知らせで伝える種別（`SettingsRollbackFailed`）にし、詳しいところに戻せなかったものと元の失敗を入れる（前はログにしか残らず、
+    /// 元のエラーの文だけが出ていた）
+    fn rollback_after(&mut self, e: AppError) -> AppError {
+        let failed = self.rollback();
+        if failed.is_empty() {
+            return e;
+        }
+        tracing::warn!("settings import: could not put back {failed:?} after {:?}", e.kind);
+        AppError::new(ErrorKind::SettingsRollbackFailed, format!("not put back: {}; first failure: {:?}: {}", failed.join(", "), e.kind, e.detail))
     }
 }
 
@@ -385,16 +715,21 @@ struct Parsed {
     zip_avatar: Option<String>,
     zip_colors: Option<crate::skins::colors::Colors>,
     zip_icons: Option<crate::skins::icons::Icons>,
+    /// v3.15.0：手で入れたアイコンの画像の目録があれば、その枠（`zip_icons` より先に使う）
+    zip_icon_set: Option<crate::skins::icons::Icons>,
+    /// v3.15.0：スキンの目録があれば、使うスキン（id と、書き出したときのスキンが zip に無くて既定にしたか）
+    zip_active: Option<(String, bool)>,
     folders: Vec<FolderOut>,
     favs: Vec<String>,
     pls: Vec<PlaylistOut>,
     tag_edits: Option<Vec<(String, i64)>>,
+    lyrics: Option<Vec<db::lyrics::ImportLyrics>>,
 }
 
 /// 確かめたあとの書き込み（背景・ライブラリのフォルダ・お気に入り・プレイリスト・手で直した印・設定）。v3.14.0 で import_entries から分けた
 /// （立ち絵の入れ替えのあとに走り、失敗したら呼び出し側が入れ替えを戻す）
 fn write_rest(db: &Db, entries: &[zip::Entry], bg_dir: &Path, parsed: Parsed) -> AppResult<ImportedParts> {
-    let Parsed { mut settings, zip_avatar, zip_colors, zip_icons, folders, favs, pls, tag_edits } = parsed;
+    let Parsed { mut settings, zip_avatar, zip_colors, zip_icons, zip_icon_set, zip_active, folders, favs, pls, tag_edits, lyrics } = parsed;
     let mut report = BackupReport::default();
     // 背景画像：zip から取り出し、画像として最後まで読めるものだけを、自前の名前でデータフォルダへ（v3.1.1 の6）
     if let Some(name) = settings.background.path.take() {
@@ -465,7 +800,14 @@ fn write_rest(db: &Db, entries: &[zip::Entry], bg_dir: &Path, parsed: Parsed) ->
         report.tag_edits = applied;
         report.tag_edits_missing = missing;
     }
+    // v3.15.0：歌詞。この PC のライブラリにある同じパスの曲に入れる（もう歌詞があれば zip の歌詞で上書き。1つのトランザクション）
+    if let Some(rows) = &lyrics {
+        let (applied, missing) = db::lyrics::import_by_paths(db, rows)?;
+        report.lyrics = applied;
+        report.lyrics_missing = missing;
+    }
     // v3.2.0：着せ替えの設定は読み込まない（スキンそのものは zip に入らず、別の PC には無いことがあるため）。
+    // v3.15.0：ただしスキンの目録のある zip では、使うスキンも zip の値にする（スキンも置き換えたので。下の zip_active）。大きさなどは今もこの PC のまま。
     // v3.10.0：ただし手で選んだ色は zip の値にする（下。値そのものが入っていて、ファイルに頼らないため）。
     // v3.9.0：ただし使う立ち絵の選択は zip の値にする（3.13.1 までは立ち絵の画像は zip に入らなかった。v3.14.0 から入り、置き換える）。
     // - 値が無い（3.8.1 までの zip）：この PC の今の選択を変えない（3.8.1 で「立ち絵を出す」を切っていた人に出てしまわないように）
@@ -480,9 +822,15 @@ fn write_rest(db: &Db, entries: &[zip::Entry], bg_dir: &Path, parsed: Parsed) ->
         skin.colors = c;
     }
     // v3.11.0：手で入れたアイコン（どの枠に入れたか）。zip に項目があれば置き換え、無ければこの PC のまま。
-    // 画像は zip に入らないので、この PC に無い枠は after_settings_import が外す
-    if let Some(i) = zip_icons {
+    // 画像は zip に入らないので、この PC に無い枠は after_settings_import が外す。
+    // v3.15.0：画像の目録のある zip では、画像を入れ替えたので、目録のとおり（settings.json の skin.icons より先）
+    if let Some(i) = zip_icon_set.or(zip_icons) {
         skin.icons = i;
+    }
+    // v3.15.0：使うスキン（スキンを置き換えたときだけ）
+    if let Some((id, missing)) = zip_active {
+        skin.active_skin_id = id;
+        report.skin_active_missing = missing;
     }
     settings.skin = skin;
     store::save(db, &settings)?;
@@ -493,6 +841,10 @@ fn write_rest(db: &Db, entries: &[zip::Entry], bg_dir: &Path, parsed: Parsed) ->
 #[cfg(test)]
 #[path = "backup_tests_v3_14.rs"]
 mod tests_v3_14;
+
+#[cfg(test)]
+#[path = "backup_tests_v3_15.rs"]
+mod tests_v3_15;
 
 #[cfg(test)]
 mod tests {
@@ -838,7 +1190,10 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp);
     }
 
-    /// v3.2.0：設定の読み込みは着せ替えの設定を変えない（スキンそのものは zip に入らず、読み込む側の PC には無いことがある）
+    /// v3.2.0：設定の読み込みは着せ替えの設定を変えない（スキンそのものは zip に入らず、読み込む側の PC には無いことがある）。
+    /// v3.15.0：スキンの欄（目録）のある zip では、使うスキンだけは zip の値になる（スキンも置き換えるので）。書き出したときのスキンが
+    /// zip に無ければ（ここでは A に入っていない）既定の見た目にして知らせる。大きさ・次の起動の印などは、今までどおりこの PC の値のまま。
+    /// 目録の無い zip（3.14.0 まで）では、使うスキンも含めて全部この PC の値のまま
     #[test]
     fn import_keeps_skin_settings_of_this_pc() {
         let tmp = tmp_dir("skin");
@@ -857,12 +1212,23 @@ mod tests {
         mine.skin.active_skin_id = "quiet-paper".into();
         mine.skin.character_scale = 0.9;
         store::save(&b, &mine).unwrap();
-        let (s2, _, _) = import(&b, &zip_path, &tmp.join("bgs"), &nd()).unwrap();
+        let (s2, r2, _) = import(&b, &zip_path, &tmp.join("bgs"), &nd()).unwrap();
         // ほかの設定は読み込む
         assert_eq!(s2.theme, "light");
-        // 着せ替えは、読み込む前のこの PC の値のまま（返す値も、保存した値も）
-        assert_eq!(s2.skin, mine.skin);
-        assert_eq!(store::load(&b).skin, mine.skin);
+        // 使うスキンは、zip に「from-other-pc」が入っていないので既定（知らせる）。ほかの着せ替えは、読み込む前のこの PC の値のまま
+        let mut want = mine.skin.clone();
+        want.active_skin_id = BUILTIN_ID.into();
+        assert!(r2.skins_replaced && r2.skin_active_missing);
+        assert_eq!(s2.skin, want);
+        assert_eq!(store::load(&b).skin, want);
+        // 目録の無い zip（3.14.0 まで）：使うスキンも、この PC の値のまま（返す値も、保存した値も）
+        let old: Vec<zip::Entry> = zip::read(&mut fs::File::open(&zip_path).unwrap(), &wanted).unwrap().into_iter().filter(|e| !e.name.starts_with(skin_zip::PREFIX)).collect();
+        let c = Db::open_memory("backup_skin_c").unwrap();
+        store::save(&c, &mine).unwrap();
+        let r3 = import_entries(&c, &old, &tmp.join("bgs"), &nd()).unwrap();
+        assert!(!r3.report.skins_replaced && !r3.report.skin_active_missing && r3.replaced_skins.is_none());
+        assert_eq!(r3.settings.skin, mine.skin);
+        assert_eq!(store::load(&c).skin, mine.skin);
         let _ = fs::remove_dir_all(&tmp);
     }
 
@@ -898,7 +1264,9 @@ mod tests {
             let r = import_entries(&b, &entries, &tmp.join("bgs"), &nd()).unwrap();
             assert_eq!(r.settings.skin.avatar, v);
             assert_eq!(r.settings.skin.character_visible, v != "none");
-            assert_eq!(r.settings.skin.active_skin_id, mine.skin.active_skin_id);
+            // v3.15.0：スキンの欄のある zip なので、使うスキンは zip の値（A に「from-other-pc」は入っていないので既定）
+            assert_eq!(r.settings.skin.active_skin_id, BUILTIN_ID);
+            assert_ne!(mine.skin.active_skin_id, BUILTIN_ID);
             assert!((r.settings.skin.character_scale - 1.8).abs() < 1e-6);
             assert!((store::load(&b).skin.character_scale - 1.8).abs() < 1e-6);
             assert_eq!(store::load(&b).skin.avatar, v);
@@ -968,7 +1336,9 @@ mod tests {
         let r = import_entries(&b, &entries, &tmp.join("bgs"), &nd()).unwrap();
         assert_eq!(r.settings.skin.colors, s.skin.colors);
         assert_eq!(store::load(&b).skin.colors, s.skin.colors);
-        assert_eq!(r.settings.skin.active_skin_id, mine.skin.active_skin_id);
+        // v3.15.0：スキンの欄のある zip なので、使うスキンは zip の値（A は既定の見た目）
+        assert_eq!(r.settings.skin.active_skin_id, BUILTIN_ID);
+        assert_ne!(mine.skin.active_skin_id, BUILTIN_ID);
         assert_eq!(r.settings.theme, "light");
         // 手の色の無い PC から書き出した zip（空の組）：読み込むと手の色が外れる
         let (entries, _) = export_entries(&a, &AppSettings::default(), &tmp.join("no-bg"), &nd()).unwrap();
@@ -1008,7 +1378,9 @@ mod tests {
 
     /// v3.11.0：手で入れたアイコンは立ち絵と同じ扱い。どの枠に入れたか（skin.icons）は zip に入り、画像は入らない。
     /// 読み込むと置き換わる（空の組なら外れる）。項目の無い zip（3.10.0 まで）ではこの PC のまま。壊れた値でも zip は断らない
-    /// （この PC に画像の無い枠を外して知らせるのは skins::runtime::after_settings_import。決まりは skins::icons::resolve のテスト）
+    /// （この PC に画像の無い枠を外して知らせるのは skins::runtime::after_settings_import。決まりは skins::icons::resolve のテスト）。
+    /// v3.15.0：画像も入るようになった（画像の目録 `icons/index.json` のある zip。tests_v3_15）。ここでは、目録の無い zip（3.14.0 まで）の
+    /// 「選択だけが入る」決まりを見る（書き出した zip から目録と画像を外して読む）。この PC に画像の無い枠は、書き出さずに数える
     #[test]
     fn import_manual_icon_choice_from_zip() {
         let tmp = tmp_dir("icons");
@@ -1031,19 +1403,25 @@ mod tests {
         let mut s = AppSettings::default();
         s.theme = "light".into();
         s.skin.icons = icons_of(&[("IconPlay", "default", "png"), ("IconStar", "filled", "webp"), ("AppTray", "default", "png")]);
-        let (entries, _) = export_entries(&a, &s, &tmp.join("no-bg"), &nd()).unwrap();
+        let (entries, rep) = export_entries(&a, &s, &tmp.join("no-bg"), &nd()).unwrap();
         let j: serde_json::Value = serde_json::from_slice(&entries.iter().find(|e| e.name == "settings.json").unwrap().data).unwrap();
         assert_eq!(j["skin"]["icons"], serde_json::json!({"AppTray": {"default": "png"}, "IconPlay": {"default": "png"}, "IconStar": {"filled": "webp"}}));
-        // 画像は入らない（zip に入るのは決まったファイルと背景だけ）
-        assert!(entries.iter().all(|e| !e.name.starts_with("icons")), "{:?}", entries.iter().map(|e| &e.name).collect::<Vec<_>>());
-        // 読み込み：置き換わる。スキンの選択はこの PC のまま
+        // v3.15.0：A に画像が無いので、画像の欄は目録（0 個）だけで、3 枠を入れなかったと数える
+        assert_eq!((rep.icons, rep.icons_skipped), (0, 3));
+        assert_eq!(entries.iter().filter(|e| e.name.starts_with("icons")).map(|e| e.name.as_str()).collect::<Vec<_>>(), vec![icon_zip::INDEX_ENTRY]);
+        // ここからは目録の無い zip（3.14.0 までの形）として読む
+        let entries: Vec<zip::Entry> = entries.into_iter().filter(|e| !e.name.starts_with(icon_zip::PREFIX) && !e.name.starts_with(skin_zip::PREFIX)).collect();
+        // 読み込み：置き換わる。スキンの選択はこの PC のまま（スキンの目録も外した、3.14.0 までの形）
         let (b, mine) = mine_db("backup_icons_b");
         let r = import_entries(&b, &entries, &tmp.join("bgs"), &nd()).unwrap();
         assert_eq!(r.settings.skin.icons, s.skin.icons);
         assert_eq!(store::load(&b).skin.icons, s.skin.icons);
         assert_eq!(r.settings.skin.active_skin_id, mine.skin.active_skin_id);
-        // 手のアイコンの無い PC から書き出した zip（空の組）：外れる
-        let (entries, _) = export_entries(&a, &AppSettings::default(), &tmp.join("no-bg"), &nd()).unwrap();
+        // 手のアイコンの無い PC から書き出した zip（空の組）：外れる（目録の無い形でも、目録のある形でも）
+        let (with_index, _) = export_entries(&a, &AppSettings::default(), &tmp.join("no-bg"), &nd()).unwrap();
+        let (b2, _) = mine_db("backup_icons_empty_index");
+        assert!(import_entries(&b2, &with_index, &tmp.join("bgs"), &nd()).unwrap().settings.skin.icons.is_empty());
+        let entries: Vec<zip::Entry> = with_index.into_iter().filter(|e| !e.name.starts_with(icon_zip::PREFIX)).collect();
         let (b, _) = mine_db("backup_icons_empty");
         assert!(import_entries(&b, &entries, &tmp.join("bgs"), &nd()).unwrap().settings.skin.icons.is_empty());
         // 項目の無い zip（3.10.0 までの形・skin ごと無い形）：この PC のまま

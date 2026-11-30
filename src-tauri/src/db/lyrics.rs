@@ -123,6 +123,82 @@ pub fn local_stamp(db: &Db) -> AppResult<String> {
     Ok(conn.query_row("SELECT strftime('%Y%m%d-%H%M%S', 'now', 'localtime')", [], |r| r.get(0))?)
 }
 
+// ---- 設定のバックアップ（zip）に入れる歌詞（v3.15.0） ----
+
+/// 曲ごとの歌詞のデータ（手動・外部の原文と時刻の補正）。曲はパスで持つ（お気に入り・手で直したタグの印と同じ）
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct LyricsByPath {
+    pub path: String,
+    pub manual: Option<String>,
+    pub external: Option<String>,
+    /// 曲ごとの時刻補正（ms。補正の行が無ければ 0）
+    pub delay_ms: i64,
+}
+
+/// 歌詞のデータ（手動・外部の歌詞か、0 でない時刻の補正）のある曲を、パスの順に全部（書き出し）
+pub fn export_by_path(db: &Db) -> AppResult<Vec<LyricsByPath>> {
+    let conn = db.reader();
+    let mut stmt = conn.prepare(
+        "SELECT t.path,
+                (SELECT raw_text FROM lyrics_sources s WHERE s.track_id = t.id AND s.source_kind = 'manual'),
+                (SELECT raw_text FROM lyrics_sources s WHERE s.track_id = t.id AND s.source_kind = 'external'),
+                COALESCE((SELECT user_delay_ms FROM track_lyrics_settings d WHERE d.track_id = t.id), 0)
+         FROM tracks t
+         WHERE EXISTS(SELECT 1 FROM lyrics_sources s WHERE s.track_id = t.id)
+            OR EXISTS(SELECT 1 FROM track_lyrics_settings d WHERE d.track_id = t.id AND d.user_delay_ms != 0)
+         ORDER BY t.path",
+    )?;
+    let rows = stmt.query_map([], |r| Ok(LyricsByPath { path: r.get(0)?, manual: r.get(1)?, external: r.get(2)?, delay_ms: r.get(3)? }))?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
+/// 読み込む1曲（確かめ終えたもの。`format` は原文から読み解き直した値）
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImportLyrics {
+    pub path: String,
+    /// (原文, "timed" か "plain")
+    pub manual: Option<(String, String)>,
+    pub external: Option<(String, String)>,
+    pub delay_ms: i64,
+}
+
+/// 設定の読み込み（v3.15.0）。この PC のライブラリにある曲（パスで引く。完全に同じパスだけ）に入れる。1つのトランザクションで書き、
+/// （入れた曲の数, 無かった曲の数）を返す。
+/// - 手動か外部の歌詞がある曲：その曲の手動・外部の歌詞と時刻の補正を、zip のものにする（この PC にもう歌詞があっても上書きする。
+///   zip に無い種類は消す。手動の歌詞は外部より先に出るので、片方だけ残すと zip の歌詞が出ないことがあるため）
+/// - 時刻の補正だけの曲（曲ファイルのタグの歌詞に合わせた補正）：補正だけを入れる（この PC の手動・外部の歌詞は残す）
+pub fn import_by_paths(db: &Db, rows: &[ImportLyrics]) -> AppResult<(usize, usize)> {
+    let mut conn = db.writer();
+    let tx = conn.transaction()?;
+    let mut applied = std::collections::HashSet::new();
+    let mut missing = std::collections::HashSet::new();
+    for row in rows {
+        let id: Option<i64> = tx.query_row("SELECT id FROM tracks WHERE path = ?1", [&row.path], |r| r.get(0)).optional()?;
+        let Some(id) = id else {
+            missing.insert(row.path.as_str());
+            continue;
+        };
+        if row.manual.is_some() || row.external.is_some() {
+            tx.execute("DELETE FROM lyrics_sources WHERE track_id = ?1", [id])?;
+            for (kind, v) in [(StoredKind::Manual, &row.manual), (StoredKind::External, &row.external)] {
+                if let Some((text, format)) = v {
+                    upsert(&tx, id, kind, text, format)?;
+                }
+            }
+        }
+        tx.execute(
+            &format!(
+                "INSERT INTO track_lyrics_settings (track_id, user_delay_ms, updated_at) VALUES (?1, ?2, {NOW_UTC})
+                 ON CONFLICT(track_id) DO UPDATE SET user_delay_ms = excluded.user_delay_ms, updated_at = excluded.updated_at"
+            ),
+            params![id, row.delay_ms],
+        )?;
+        applied.insert(id);
+    }
+    tx.commit()?;
+    Ok((applied.len(), missing.len()))
+}
+
 // ---- 歌詞をネットから取る（v3.1.0。移行 3 の lyrics_fetch_misses） ----
 
 /// ネットから取る候補の1曲（手元の値だけ。パスは曲のタグを読むのに使い、外へは送らない）

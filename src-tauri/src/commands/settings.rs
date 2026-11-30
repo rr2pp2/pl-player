@@ -180,8 +180,13 @@ pub async fn settings_export(app: AppHandle, state: State<'_, AppState>) -> AppR
     };
     // v3.8.0：出力先の設定は Rust が DB に持つ。つまみを動かしている途中の値も入るよう、書き出す前に保存し直す
     state.controller.save_outputs();
-    // v3.14.0：登録した立ち絵も入れる。この版の読み込みの上限を超えるなら、ファイルを作らずに断る
-    Ok(Some(backup::export(&state.db, &state.settings(), &state.paths.bg_dir, &crate::skins::runtime::dirs(&state), &dest)?))
+    // v3.14.0：登録した立ち絵も入れる。この版の読み込みの上限を超えるなら、ファイルを作らずに断る。
+    // v3.15.0：スキンと手で入れたアイコンの画像・歌詞も入れる。手で入れたアイコンの鍵を持ってから今の設定を読み、画像を読む
+    // （入れる・外すと行き違って、設定と画像が食い違った zip にならないように。立ち絵とスキンの鍵は backup の中で取る）
+    let _icons = crate::skins::icons::files_lock();
+    let now = state.settings();
+    // 検査 2 回目 N3'：v3.15.0 の種別は、詳しいところ（英語の内部の文）を画面に出さずにログへ
+    Ok(Some(backup::export(&state.db, &now, &state.paths.bg_dir, &crate::skins::runtime::dirs(&state), &dest).map_err(backup::for_screen)?))
 }
 
 /// 設定の読み込み
@@ -200,9 +205,12 @@ pub async fn settings_import(app: AppHandle, state: State<'_, AppState>) -> AppR
     // 鍵の中は zip と DB を読み書きするだけ（出力先の取り込み・ホットキー・知らせは鍵の外）
     // v3.14.0：zip に立ち絵の欄があれば、この PC の立ち絵を zip のものに置き換える（鍵の中。全部を確かめてから入れ替え、設定・DB を書けなければ戻す）。
     // 退けた前の立ち絵（replaced_avatars）は、画面の立ち絵を当て直してから手放して消す（使っている立ち絵を消すときと同じく、画面が絵を手放してから）
-    let backup::Imported { settings, report, folders, outputs, replaced_avatars } = {
+    // v3.15.0：スキンと手で入れたアイコンも同じく置き換える。手で入れたアイコンの鍵は、書く鍵より先に取る（アイコンの鍵の順番は
+    // 「アイコンの鍵 → 書く鍵」。逆に取ると、アイコンを入れる・戻す操作と行き違って固まる）。スキンと立ち絵の鍵は書く鍵の中で取る
+    let backup::Imported { settings, report, folders, outputs, replaced_avatars, replaced_skins, replaced_icons } = {
+        let _i = crate::skins::icons::files_lock();
         let _w = state.settings_write.lock().unwrap_or_else(|p| p.into_inner());
-        let imported = backup::import_full(&state.db, &src, &state.paths.bg_dir, &crate::skins::runtime::dirs(&state))?;
+        let imported = backup::import_full(&state.db, &src, &state.paths.bg_dir, &crate::skins::runtime::dirs(&state)).map_err(backup::for_screen)?;
         *state.settings.lock().unwrap_or_else(|p| p.into_inner()) = imported.settings.clone();
         imported
     };
@@ -215,10 +223,14 @@ pub async fn settings_import(app: AppHandle, state: State<'_, AppState>) -> AppR
     emit_settings(&app, &state);
     let _ = app.emit(ev::PLAYLISTS, ());
     let _ = app.emit(ev::LIBRARY, ());
-    // v3.9.0：zip の「使う立ち絵」がこの PC に無い立ち絵・スキンなら「スキンの立ち絵」に戻し、画面の立ち絵を当て直す
+    // v3.9.0：zip の「使う立ち絵」がこの PC に無い立ち絵・スキンなら「スキンの立ち絵」に戻し、画面の立ち絵を当て直す。
+    // v3.15.0：使うスキン（zip で置き換えたとき）も当て直す（読めなければ既定に戻して知らせる）
     crate::skins::runtime::after_settings_import(&app);
-    // v3.14.0：画面の立ち絵を当て直したので、置き換える前の立ち絵のファイルを消す（消せなかった分は次の起動で消える）
+    // v3.14.0：画面の立ち絵を当て直したので、置き換える前の立ち絵のファイルを消す（消せなかった分は次の起動で消える）。
+    // v3.15.0：スキン（使うスキンを当て直したあと）と手で入れたアイコン（当て直したあと）も同じ
     drop(replaced_avatars);
+    drop(replaced_skins);
+    drop(replaced_icons);
     // 読み込んだライブラリのフォルダを取り込む（この PC にあるものだけ）。
     // v3.1.1：ネットワーク上の場所は backup::import が入れない。在るかの確かめは取り込みのスレッドの中で行う
     let folders: Vec<PathBuf> = folders.into_iter().map(|(p, _)| PathBuf::from(p)).collect();

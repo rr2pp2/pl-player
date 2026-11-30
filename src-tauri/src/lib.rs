@@ -164,10 +164,15 @@ pub(crate) fn data_paths(data_dir: &std::path::Path) -> Paths {
 /// 起動のときに、データの置き場所のフォルダを用意する（setup の最初。v3.14.0 で切り出した）。
 /// **`avatars\` を作る前に**、設定の読み込みの立ち絵の入れ替えの途中で落ちた形（`avatars\` が無く、前の立ち絵が
 /// `avatars-staging\replaced-…` にだけある）を戻す（`recover_interrupted`）。作ってからでは「`avatars\` がある」になって戻せず、
-/// あとの掃除で前の立ち絵が消えていた（検査 2 回目の指摘。起動で `avatars\` を作るのはここだけ。ほかに作るのは立ち絵を作るとき）
+/// あとの掃除で前の立ち絵が消えていた（検査 2 回目の指摘。起動で `avatars\` を作るのはここだけ。ほかに作るのは立ち絵を作るとき）。
+/// v3.15.0：設定の読み込みでスキン（`skins\`）と手で入れたアイコン（`icons\`）も同じ作りで入れ替えるので、同じくここで作る前に戻す
 pub(crate) fn prepare_data_dirs(paths: &Paths) -> std::io::Result<()> {
     let data_dir = &paths.data_dir;
-    skins::avatars::backup::recover_interrupted(&skins::Dirs::new(data_dir));
+    // v3.15.0：スキン（`skins\`）と手で入れたアイコン（`icons\`）も、立ち絵と同じく作る前に戻す
+    let looks = skins::Dirs::new(data_dir);
+    skins::avatars::backup::recover_interrupted(&looks);
+    skins::package::backup::recover_interrupted(&looks);
+    skins::icons::backup::recover_interrupted(&looks);
     for d in [data_dir, &paths.thumbs_dir, &paths.art_dir, &paths.bg_dir, &data_dir.join("skins"), &data_dir.join("avatars"), &data_dir.join("icons")] {
         std::fs::create_dir_all(d)?;
     }

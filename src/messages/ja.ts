@@ -79,7 +79,18 @@ export const errorText: Record<ErrorCode, string> = {
   // 設定のバックアップ（v3.14.0）
   settings_avatars_invalid: "zip の立ち絵に使えないものがあったので、何も読み込みませんでした（30 体まで。画像と名前は「＋ 立ち絵を追加…」と同じ決まり）。この PC の設定と立ち絵はそのままです。",
   settings_avatars_folder: "この PC の立ち絵のフォルダを入れ替えられなかったので、何も読み込みませんでした（ほかのアプリが立ち絵の画像を開いている・フォルダがリンク など）。zip は読めます。立ち絵の画像を開いているアプリを閉じてから、もう一度お試しください。この PC の設定と立ち絵はそのままです。",
-  settings_too_large: "設定の zip が大きすぎるので、書き出しませんでした（読み込めるのは 96MB まで）。大きな立ち絵や背景の画像を減らしてから、もう一度お試しください。",
+  settings_too_large: "設定の zip が大きすぎるので、書き出しませんでした（読み込めるのは 96MB まで）。大きなスキン・立ち絵・アイコン・背景の画像を減らしてから、もう一度お試しください。",
+  // 設定のバックアップ（v3.15.0）：スキン・手で入れたアイコン・歌詞
+  settings_skins_invalid: "zip のスキンに使えないものがあったので、何も読み込みませんでした（30 個まで。スキンは「＋ zip を取り込む…」と同じ決まり）。この PC の設定とスキンはそのままです。",
+  settings_too_many_skins: "この PC のスキンが 30 個を超えているので、設定を書き出しませんでした（設定のバックアップに入れられるスキンは 30 個まで）。「設定」→「着せ替え」で使わないスキンを削除して 30 個以下にしてから、もう一度お試しください。",
+  settings_rollback_failed: "設定を読み込めませんでした。途中まで入れ替えたもの（スキン・手で入れたアイコン・立ち絵）のうち、元に戻せなかったものがあります。そのぶんは zip のものに替わったままです。見た目を確かめ、気になるときは前に書き出した設定を読み込み直してください。",
+  settings_skins_folder: "この PC のスキンのフォルダを入れ替えられなかったので、何も読み込みませんでした（ほかのアプリがスキンの画像を開いている・フォルダがリンク など）。zip は読めます。スキンの画像を開いているアプリを閉じてから、もう一度お試しください。この PC の設定とスキンはそのままです。",
+  settings_icons_invalid: "zip の手で入れたアイコンに使えないものがあったので、何も読み込みませんでした（画像は「アイコン」の欄に入れるときと同じ決まり）。この PC の設定とアイコンはそのままです。",
+  settings_icons_folder: "この PC の手で入れたアイコンのフォルダを入れ替えられなかったので、何も読み込みませんでした（ほかのアプリがアイコンの画像を開いている・フォルダがリンク など）。zip は読めます。アイコンの画像を開いているアプリを閉じてから、もう一度お試しください。この PC の設定とアイコンはそのままです。",
+  settings_lyrics_invalid: "zip の歌詞に使えないものがあったので、何も読み込みませんでした（1曲 1MB まで・中身の無い歌詞・時刻の補正が ±10 分を超える など）。この PC の設定と歌詞はそのままです。",
+  // 取り違え（v3.15.0）。何も入れていない・何も変えていない
+  skin_zip_is_settings: "これは設定のバックアップの zip です。「設定」→「アプリ」の「読み込む…」から開いてください。",
+  settings_zip_is_skin: "これはスキンの zip です。「設定」→「着せ替え」の「＋ zip を取り込む…」から開いてください。",
   other: "処理を完了できませんでした。",
 };
 
@@ -384,7 +395,7 @@ export function skinNoticeText(n: SkinNotice): { level: "info" | "error"; text: 
       return {
         level: "error",
         text: `手で入れたアイコンのうち ${n.count ?? 0} 個は、画像が見つからないか読めなかったので外しました（スキンのアイコンか、元のアイコンに戻ります）。`,
-        detail: "画像のファイルが消えたか、壊れています。設定のバックアップ（zip）には画像が入らないので、別の PC で書き出した zip を読み込んだときもこうなります。「設定 → 着せ替え」の「アイコン」の欄で入れ直してください。",
+        detail: "画像のファイルが消えたか、壊れています。3.14.0 までに書き出した設定のバックアップ（zip）には画像が入らないので、別の PC で書き出したその zip を読み込んだときもこうなります。「設定 → 着せ替え」の「アイコン」の欄で入れ直してください。",
       };
     default:
       return { level: "info", text: n.code, detail: "" };
@@ -439,7 +450,7 @@ export function yearlyStartNote(t: { since: number; startedAt: number | null; ra
   return `${YEARLY_SINCE_VERSION} から数え始めたので、${yearlyDate(t.startedAt)}より前の再生は入っていません。`;
 }
 
-// ---------------- 設定のバックアップ（zip）。v3.14.0 で SettingsView.tsx から移した（立ち絵と手で直した印を足した） ----------------
+// ---------------- 設定のバックアップ（zip）。v3.14.0 で SettingsView.tsx から移した（立ち絵と手で直した印を足した）。v3.15.0 でスキン・アイコンの画像・歌詞を足した ----------------
 
 /** 「読み込む…」を押したとき、ファイルを選ぶ前に出す確認（危険な確認：最初のフォーカスは「キャンセル」） */
 export const settingsImportConfirm = {
@@ -447,14 +458,16 @@ export const settingsImportConfirm = {
   body:
     "テーマ・背景・UI 設定・ショートカットは読み込んだ内容で置き換わります。プレイリストは追加し、お気に入りと手で直したタグの印は足します。" +
     "zip に立ち絵が入っているとき（3.14.0 から書き出した zip）は、この PC の立ち絵を全部消して、zip の立ち絵に置き換えます（元に戻せません。前の版で書き出した zip では、立ち絵は今のままです）。" +
+    "3.15.0 から書き出した zip では、スキンと手で入れたアイコンも同じく、この PC のものを全部消して zip のものに置き換え、書き出したときに使っていたスキンに切り替えます（元に戻せません）。" +
+    "歌詞は、この PC のライブラリにある同じ場所の曲に入れます。zip に歌詞がある曲は、その曲の歌詞（手で入れた歌詞・ネットから取った歌詞・時刻の補正）が丸ごと zip のものに置き換わり、手で入れた歌詞が消えることもあります（元に戻せません）。" +
     "「歌詞をネットから取る」と「ごみ箱へ移す」ボタンは、読み込んだ内容にかかわらずオフになります（使うときは、この画面でオンにしてください）。",
   ok: "読み込むファイルを選ぶ",
 };
 
 /** 設定の欄の説明（対象と、人に渡すときの注意） */
 export const settingsBackupHint =
-  "対象：テーマ・背景・UI 設定・ショートカット・プレイリスト・お気に入り・ライブラリ設定・出力先・追加した立ち絵（画像も）・手で直したタグの印（1つの zip）。歌詞とスキンは入りません（着せ替えの選択は、読み込んでも今のまま）。" +
-  "再生デバイスの名前と立ち絵の画像が入るので、人に渡すときは気をつけてください。「歌詞をネットから取る」と「ごみ箱へ移す」ボタンは、読み込むと常にオフになります。隠した項目と設定のタブの並びは入ります。";
+  "対象：テーマ・背景・UI 設定・ショートカット・プレイリスト・お気に入り・ライブラリ設定・出力先・取り込んだスキンと使っているスキン・手で入れたアイコン（画像も）・追加した立ち絵（画像も）・手で直したタグの印・歌詞（1つの zip）。" +
+  "再生デバイスの名前と、スキン・アイコン・立ち絵の画像、歌詞がそのまま入るので、人に渡すときは気をつけてください。「歌詞をネットから取る」と「ごみ箱へ移す」ボタンは、読み込むと常にオフになります。隠した項目と設定のタブの並びは入ります。";
 
 /** 書き出し・読み込みのあとの知らせ（出す順） */
 export function backupReportTexts(r: BackupReport, kind: "export" | "import"): { level: "info" | "error"; text: string }[] {
@@ -462,20 +475,39 @@ export function backupReportTexts(r: BackupReport, kind: "export" | "import"): {
   if (kind === "export") {
     out.push({
       level: "info",
-      text: `設定を書き出しました（プレイリスト${r.playlists}件・お気に入り${r.favorites}曲・フォルダ${r.folders}件・立ち絵${r.avatars}体・手で直したタグの印${r.tagEdits}曲）`,
+      text:
+        `設定を書き出しました（プレイリスト${r.playlists}件・お気に入り${r.favorites}曲・フォルダ${r.folders}件・スキン${r.skins}個・` +
+        `手で入れたアイコン${r.icons}個・立ち絵${r.avatars}体・手で直したタグの印${r.tagEdits}曲・歌詞${r.lyrics}曲）`,
     });
+    if (r.skinsSkipped > 0) out.push({ level: "error", text: `読めないスキン・大きすぎるスキン（1つ 25MB まで）${r.skinsSkipped} 個は、zip に入れませんでした。` });
+    if (r.iconsSkipped > 0) out.push({ level: "error", text: `画像が見つからないか読めない手のアイコン ${r.iconsSkipped} 個は、zip に入れませんでした。` });
     if (r.avatarsSkipped > 0) out.push({ level: "error", text: `読めない立ち絵 ${r.avatarsSkipped} 体は、zip に入れませんでした。` });
+    if (r.lyricsSkipped > 0) out.push({ level: "error", text: `決まりに合わない歌詞（1曲 1MB まで・中身の無い歌詞）が ${r.lyricsSkipped} 曲にあったので、その歌詞は zip に入れませんでした。` });
+    // 検査 1 回目 N2：置き場所を読めなかった欄は入れていない（この zip を読み込んでも、その欄は読み込む PC のまま）
+    const unread = [r.skinsUnreadable && "スキン", r.iconsUnreadable && "手で入れたアイコン", r.avatarsUnreadable && "立ち絵"].filter(Boolean);
+    if (unread.length > 0) {
+      out.push({
+        level: "error",
+        text: `${unread.join("・")}のフォルダを読めなかった（リンクになっている など）ので、${unread.join("・")}は zip に入れませんでした。この zip を読み込んでも、${unread.join("・")}は読み込む PC のままです。`,
+      });
+    }
     return out;
   }
+  // v3.15.0：スキン・アイコンは置き換えたときだけ（0 個でも「置き換え」と出す。立ち絵と同じ）。歌詞は入れた曲があるときだけ（手で直した印と同じ）
+  const skins = r.skinsReplaced ? `・スキン${r.skins}個（この PC のスキンと置き換え）` : "";
+  const icons = r.iconsReplaced ? `・手で入れたアイコン${r.icons}個（この PC の手のアイコンと置き換え）` : "";
   const avatars = r.avatarsReplaced ? `・立ち絵${r.avatars}体（この PC の立ち絵と置き換え）` : "";
   const marks = r.tagEdits > 0 ? `・手で直したタグの印${r.tagEdits}曲` : "";
-  out.push({ level: "info", text: `設定を読み込みました（プレイリスト${r.playlists}件・フォルダ${r.folders}件${avatars}${marks}）` });
+  const lyrics = r.lyrics > 0 ? `・歌詞${r.lyrics}曲` : "";
+  out.push({ level: "info", text: `設定を読み込みました（プレイリスト${r.playlists}件・フォルダ${r.folders}件${skins}${icons}${avatars}${marks}${lyrics}）` });
+  if (r.skinActiveMissing) out.push({ level: "error", text: "zip を書き出したときに使っていたスキンが zip に入っていなかったので、既定の見た目にしました。" });
   if (r.foldersRejected > 0) out.push({ level: "error", text: `ネットワーク上の場所なので、ライブラリのフォルダ ${r.foldersRejected} 件を入れませんでした。` });
   if (r.backgroundRejected) out.push({ level: "error", text: "背景画像は画像として読めなかったので、読み込みませんでした。" });
-  const miss = r.playlistTracksMissing + r.favoritesMissing + r.tagEditsMissing;
+  const miss = r.playlistTracksMissing + r.favoritesMissing + r.tagEditsMissing + r.lyricsMissing;
   if (miss > 0) {
     const parts = [`プレイリスト ${r.playlistTracksMissing}`, `お気に入り ${r.favoritesMissing}`];
     if (r.tagEditsMissing > 0) parts.push(`手で直したタグの印 ${r.tagEditsMissing}`);
+    if (r.lyricsMissing > 0) parts.push(`歌詞 ${r.lyricsMissing}`);
     out.push({
       level: "error",
       text: `この PC のライブラリに見つからない曲が ${miss} 件ありました（${parts.join("・")}）。曲の場所が違う可能性があります。`,

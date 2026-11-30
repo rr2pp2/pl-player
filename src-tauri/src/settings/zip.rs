@@ -115,7 +115,8 @@ fn u32_at(b: &[u8], i: usize) -> Option<u32> {
 pub const MAX_ZIP_BYTES: u64 = 96 * 1024 * 1024;
 
 /// 中央ディレクトリに並べてよい項目の数（v3.13.1 までにこのアプリが書くのは7つまで。v3.14.0 から立ち絵の画像（30 体×2枚まで）と
-/// 立ち絵の目録・手で直した印で、多くて 70 ほど）
+/// 立ち絵の目録・手で直した印で、多くて 70 ほど。v3.15.0 から歌詞・スキン（1つ1項目）・手で入れたアイコンの画像（43 枠まで）と目録2つで、
+/// スキンが 30 個あっても 160 ほど）
 pub const MAX_ENTRIES: usize = 4096;
 
 /// `write` が書く zip のバイト数（ローカルヘッダ 30＋名前＋中身、中央ディレクトリ 46＋名前、終わりの記録 22）。
@@ -133,13 +134,26 @@ pub fn written_size(entries: &[Entry]) -> u64 {
 /// - 取り出した中身の合計も上限を超えない。同じ名前が2つあれば断る
 ///
 /// v3.13.1：断る文の中の zip の名前は `shown_name` を通す（着せ替えの取り込みと同じ見え方。docs\着せ替え_仕様.md 3章）
+/// v3.15.0：アプリの読み込みは、選んだ zip をメモリに読んでから `read_bytes` で読む（スキンの zip を選んだかを同じバイト列で見るため）。
+/// こちらはテストがファイルから読むのに使う（決まりは同じ `read_slice`）
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn read<R: Read>(input: &mut R, want: &dyn Fn(&str) -> bool) -> Result<Vec<Entry>, String> {
     read_limited(input, want, MAX_ZIP_BYTES)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn read_limited<R: Read>(input: &mut R, want: &dyn Fn(&str) -> bool, max: u64) -> Result<Vec<Entry>, String> {
     let mut b = Vec::new();
     input.take(max + 1).read_to_end(&mut b).map_err(|e| e.to_string())?;
+    read_slice(&b, want, max)
+}
+
+/// `read` と同じ。zip 全体をもうメモリに読んであるとき（v3.15.0：設定の読み込みが、スキンの zip を選んだかを同じバイト列で見るため）
+pub fn read_bytes(b: &[u8], want: &dyn Fn(&str) -> bool) -> Result<Vec<Entry>, String> {
+    read_slice(b, want, MAX_ZIP_BYTES)
+}
+
+fn read_slice(b: &[u8], want: &dyn Fn(&str) -> bool, max: u64) -> Result<Vec<Entry>, String> {
     if b.len() as u64 > max {
         return Err(format!("zip: too large (over {max} bytes)"));
     }

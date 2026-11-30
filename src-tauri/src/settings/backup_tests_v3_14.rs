@@ -10,14 +10,14 @@ use crate::skins::avatars::{self, Slot};
 use crate::skins::testkit::*;
 
 /// 1台の PC（DB・着せ替えの置き場所・背景の置き場所）
-struct Pc {
-    db: Db,
-    dirs: Dirs,
-    bg: PathBuf,
-    base: PathBuf,
+pub(super) struct Pc {
+    pub(super) db: Db,
+    pub(super) dirs: Dirs,
+    pub(super) bg: PathBuf,
+    pub(super) base: PathBuf,
 }
 
-fn pc(tag: &str) -> Pc {
+pub(super) fn pc(tag: &str) -> Pc {
     let base = crate::test_tmp().join(format!("plp-bk314-{tag}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&base);
     let data = base.join("data");
@@ -31,7 +31,7 @@ impl Drop for Pc {
     }
 }
 
-fn track(db: &Db, path: &str) -> i64 {
+pub(super) fn track(db: &Db, path: &str) -> i64 {
     upsert(&db.writer(), &TrackInfo { path: path.into(), ..Default::default() }).unwrap().0
 }
 
@@ -44,18 +44,18 @@ fn marks(db: &Db) -> BTreeMap<String, i64> {
 }
 
 /// 立ち絵を作る（使う人が「＋ 立ち絵を追加…」で足すのと同じ道）
-fn add(d: &Dirs, name: &str, playing: (Vec<u8>, &str), stopped: Option<(Vec<u8>, &str)>) -> String {
+pub(super) fn add(d: &Dirs, name: &str, playing: (Vec<u8>, &str), stopped: Option<(Vec<u8>, &str)>) -> String {
     let (p, _) = avatars::pick_bytes(playing.0, &format!("p.{}", playing.1), Slot::Playing).unwrap();
     let s = stopped.map(|(b, e)| avatars::pick_bytes(b, &format!("s.{e}"), Slot::Stopped).unwrap().0);
     avatars::create(d, name, &p, s.as_ref()).unwrap().id
 }
 
-fn still(color: [u8; 3]) -> Vec<u8> {
+pub(super) fn still(color: [u8; 3]) -> Vec<u8> {
     png(&figure(36, 64, color, 0))
 }
 
 /// フォルダの中身（相対パス → 大きさと CRC。リンクは「link」）。無いフォルダは空
-fn tree(dir: &Path) -> BTreeMap<String, String> {
+pub(super) fn tree(dir: &Path) -> BTreeMap<String, String> {
     fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<String, String>) {
         let Ok(rd) = fs::read_dir(dir) else { return };
         for e in rd.flatten() {
@@ -153,7 +153,7 @@ fn export_a(tag: &str) -> (Pc, Vec<String>, Vec<zip::Entry>) {
     (a, ids, entries)
 }
 
-fn write_zip(dir: &Path, name: &str, entries: &[zip::Entry]) -> PathBuf {
+pub(super) fn write_zip(dir: &Path, name: &str, entries: &[zip::Entry]) -> PathBuf {
     fs::create_dir_all(dir).unwrap();
     let p = dir.join(name);
     zip::write(&mut fs::File::create(&p).unwrap(), entries).unwrap();
@@ -172,7 +172,7 @@ fn with_index(mut entries: Vec<zip::Entry>, f: impl FnOnce(&mut serde_json::Valu
     entries
 }
 
-fn with_data(mut entries: Vec<zip::Entry>, name: &str, data: Vec<u8>) -> Vec<zip::Entry> {
+pub(super) fn with_data(mut entries: Vec<zip::Entry>, name: &str, data: Vec<u8>) -> Vec<zip::Entry> {
     entries.iter_mut().find(|e| e.name == name).unwrap_or_else(|| panic!("{name}")).data = data;
     entries
 }
@@ -582,8 +582,9 @@ fn check_fits_uses_the_written_size() {
     let (entries, r) = export_entries(&a.db, &s, &a.bg, &a.dirs).unwrap();
     assert!(r.background && r.outputs);
     let others = entries.iter().filter(|e| !e.name.starts_with("avatars/")).count();
-    assert_eq!(others, 8, "{:?}", entries.iter().map(|e| &e.name).collect::<Vec<_>>());
-    assert!(others + 1 + avatars::MAX_AVATARS * 2 <= zip::MAX_ENTRIES);
+    // v3.15.0：歌詞・手で入れたアイコンの目録・スキンの目録の3つが増えた（11）。アイコンの画像は 43 枠まで、スキンは1つ1項目
+    assert_eq!(others, 11, "{:?}", entries.iter().map(|e| &e.name).collect::<Vec<_>>());
+    assert!(others + 1 + avatars::MAX_AVATARS * 2 + crate::skins::icons::all_slots().len() + 1000 <= zip::MAX_ENTRIES);
 }
 
 /// 3.13.1 までの版が 3.14.0 の zip を読むとき：取り出す名前（3.13.1 の `wanted`）は今までの名前だけで、立ち絵と印の項目は読み飛ばす。
@@ -612,9 +613,14 @@ fn a_3_13_1_reader_skips_the_new_entries() {
     assert!(!imp.report.avatars_replaced);
     drop(imp);
     assert_eq!(tree(&b.dirs.avatars), before);
-    // 書き出した zip の中に、まだ数えていない新しい名前が無い（足したら上のテストも見直す）
+    // 書き出した zip の中に、まだ数えていない新しい名前が無い（足したら上のテストも見直す。v3.15.0 の歌詞・スキン・アイコンは tests_v3_15 で見る）
     let all = zip::read(&mut fs::File::open(&z).unwrap(), &|_| true).unwrap();
-    assert!(all.iter().all(|e| wanted_3131(&e.name) || e.name == TAG_EDITS || e.name.starts_with("avatars/")));
+    assert!(all.iter().all(|e| wanted_3131(&e.name)
+        || e.name == TAG_EDITS
+        || e.name.starts_with("avatars/")
+        || e.name == LYRICS
+        || e.name.starts_with("skins/")
+        || e.name.starts_with("icons/")));
 }
 
 /// 手で走らせる補助：3.14.0 の zip（立ち絵2体・手で直した印・背景・プレイリスト入り）を書き出す。3.13.1 のソースで読めるかを確かめるため

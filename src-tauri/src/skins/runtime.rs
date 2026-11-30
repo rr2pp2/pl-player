@@ -313,7 +313,7 @@ pub fn startup(app: &AppHandle, safe_arg: bool) {
     refresh_character(app, &state, true);
     // v3.11.0：手で入れたアイコン（画像が無い・読めない枠は外して知らせる）。書く途中で終わった一時の場所を消す。
     // ウィンドウ・トレイのアイコンを手で入れていれば当て直す（スキンが無いときは startup_inner が当てていないため）
-    icons::clean_staging(&dirs(&state));
+    icons::start_clean_staging(&dirs(&state));
     refresh_icons(app, &state, true);
     let safe = lock(&state).safe_mode;
     if !safe && has_manual_app_icon(&state) {
@@ -784,9 +784,11 @@ pub fn use_avatar(app: &AppHandle, choice: &str) -> AppResult<SkinState> {
     Ok(snapshot(&state, false))
 }
 
-/// 設定の読み込み（zip）のあと：zip の「使う立ち絵」がこの PC に無ければ「スキンの立ち絵」に戻して知らせ、画面の立ち絵を当て直す
+/// 設定の読み込み（zip）のあと：zip の「使う立ち絵」がこの PC に無ければ「スキンの立ち絵」に戻して知らせ、画面の立ち絵を当て直す。
+/// v3.15.0：使うスキンも当て直す（zip でスキンを置き換えたときは、中身もパスも変わったので読み直す。セーフモードの間は当てない）
 pub fn after_settings_import(app: &AppHandle) {
     let state = app.state::<AppState>();
+    reload_skin(app, &state);
     refresh_character(app, &state, true);
     // v3.11.0：zip の値で使われなくなった枠の画像を先に消す（残しておくと、あとで同じ枠を指す zip を読んだとき、
     // 使った覚えのない古い画像が出るため）。消すのは読み込んだ設定に無い枠だけ（読み直しで外れた枠は、下の refresh_icons が外す）
@@ -798,6 +800,39 @@ pub fn after_settings_import(app: &AppHandle) {
     refresh_icons(app, &state, true);
     reapply_app_icons(app, &state);
     emit(app, &state);
+}
+
+/// v3.15.0：保存している使うスキンを読み直して当てる（設定の読み込みのあと）。セーフモードの間は当てない（保存しているスキンは変えない）。
+/// 読めなければ既定の見た目に戻して知らせる（`broken_fallback`）。戻す保存は、書く鍵の中で、まだその選択のままのときだけ（間に別の操作が
+/// スキンを替えていたら上書きしない。立ち絵の `fallback_avatar` と同じ）。ウィンドウ・トレイのアイコンは、呼び出し側があとで当て直す
+fn reload_skin(app: &AppHandle, state: &AppState) {
+    if lock(state).safe_mode {
+        return;
+    }
+    let id = state.settings().skin.active_skin_id;
+    if id == BUILTIN_ID {
+        lock(state).current = None;
+        return;
+    }
+    match package::load(&dirs(state), &id, &app_version(app)) {
+        Ok(inst) => {
+            lock(state).current = Some(inst.resolve());
+        }
+        Err(e) => {
+            tracing::warn!("skin {id} could not be loaded after a settings import: {:?}", e.kind);
+            let _ = update_settings(app, state, |s| fallback_skin(s, &id));
+            let mut rt = lock(state);
+            rt.current = None;
+            if rt.notice.is_none() {
+                rt.notice = Some(SkinNotice { code: "broken_fallback".into(), id: Some(id), error: Some(e.kind), count: None });
+            }
+        }
+    }
+}
+
+/// v3.15.0：使うスキンが読めないと分かったときに書く設定。今の値が、読めなかった値（`failed`）のままのときだけ既定に戻す
+pub(crate) fn fallback_skin(cur: &AppSettings, failed: &str) -> Option<AppSettings> {
+    (cur.skin.active_skin_id == failed && failed != BUILTIN_ID).then(|| with_active(cur.clone(), BUILTIN_ID))
 }
 
 // ---------------- v3.11.0：手で入れるアイコン ----------------

@@ -11,6 +11,7 @@
 //! - どの枠に何を入れたか（形式）は設定の `skin.icons`（名前 → 状態 → 形式）。画面から来た設定の保存（`settings_set`）では変わらない
 //! - ファイルを置く・消すのと、設定の `skin.icons` を書くのは、`files_lock` の中で一続きにする（同じ枠を2つ同時に入れても、
 //!   ファイルと設定が食い違わない）。鍵の順番は いつも files_lock → 設定を書く鍵（settings_write）で、逆に取る所は無い
+//!   （v3.15.0：設定の読み込みも、窓口がこの鍵を先に取ってから書く鍵を取る。子のモジュール `backup`）
 //! - ドロップ：画面は落とした位置だけを知らせ、パスは渡さない。OS から落としたパスは Rust がウィンドウの知らせ（`record_drop`）で
 //!   控えておき、画面が知らせた位置と同じ落とし方のものだけを使う（`take_drop`。画面から Rust にパスを渡す窓口は作らない）
 
@@ -509,6 +510,13 @@ pub fn remove_all(dirs: &Dirs) {
     clean_staging(dirs);
 }
 
+/// 起動のときの片付け（v3.15.0）：設定の読み込みのアイコンの入れ替えの途中で落ちていたら、前のアイコンを戻してから一時の場所を消す。
+/// 動いている間の `clean_staging`（`remove_all` から呼ぶ）では戻さない（読み込みが退けた前のアイコンを、消す前に戻してしまわないため）
+pub fn start_clean_staging(dirs: &Dirs) {
+    backup::recover_interrupted(dirs);
+    clean_staging(dirs);
+}
+
 /// 一時の場所を消す（起動のとき。書く途中で終わったものの残り）
 pub fn clean_staging(dirs: &Dirs) {
     if fs::symlink_metadata(&dirs.icon_staging).map(|m| !package::is_reparse(&m)).unwrap_or(false) {
@@ -584,6 +592,10 @@ pub(crate) fn pick_dropped(d: Option<Dropped>, x: f64, y: f64, now: Instant) -> 
         n => Err(skin_error(ErrorKind::IconDropInvalid, format!("{n} items were dropped"))),
     }
 }
+
+/// v3.15.0：設定のバックアップ（zip）に入れる手で入れたアイコンの画像（書き出し・確かめ・置き換え）
+#[path = "icons_backup.rs"]
+pub mod backup;
 
 #[cfg(test)]
 #[path = "icons_tests.rs"]

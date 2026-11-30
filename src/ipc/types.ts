@@ -67,6 +67,18 @@ export type ErrorCode =
   | "settings_avatars_invalid"
   | "settings_avatars_folder"
   | "settings_too_large"
+  // 設定のバックアップ（v3.15.0）：スキン・手で入れたアイコン・歌詞。読み込みで断ったときは何も変えていない
+  | "settings_skins_invalid"
+  | "settings_skins_folder"
+  | "settings_icons_invalid"
+  | "settings_icons_folder"
+  | "settings_lyrics_invalid"
+  // 検査 1 回目の直し（v3.15.0）：スキンが 30 個を超えて書き出さなかった・読み込みの失敗のあと入れ替えの一部を戻せなかった
+  | "settings_too_many_skins"
+  | "settings_rollback_failed"
+  // 取り違え（v3.15.0）：設定の zip をスキンの取り込みで開いた・スキンの zip を設定の読み込みで開いた
+  | "skin_zip_is_settings"
+  | "settings_zip_is_skin"
   | "other";
 
 /** v3.3.0：曲をごみ箱へ移した結果。移せなかった曲は、ファイルもライブラリもそのまま */
@@ -473,6 +485,30 @@ export interface BackupReport {
   tagEdits: number;
   /** v3.14.0：読み込み：印のうち、この PC のライブラリに無かった曲の数 */
   tagEditsMissing: number;
+  /** v3.15.0：スキンの数（書き出し：zip に入れた数。読み込み：zip から入れた数。skinsReplaced が false のときは 0） */
+  skins: number;
+  /** v3.15.0：読み込み：zip にスキンの欄（skins/index.json）があり、この PC のスキンを zip のものに置き換えた */
+  skinsReplaced: boolean;
+  /** v3.15.0：書き出し：読めない・スキンの zip の大きさ（25MB）に収まらないので入れなかったスキンの数 */
+  skinsSkipped: number;
+  /** v3.15.0：読み込み：書き出したときに使っていたスキンが zip に無かったので、既定の見た目にした */
+  skinActiveMissing: boolean;
+  /** v3.15.0：手で入れたアイコンの数（書き出し：画像を入れた枠の数。読み込み：zip から入れた数。iconsReplaced が false のときは 0） */
+  icons: number;
+  /** v3.15.0：読み込み：zip にアイコンの画像の欄（icons/index.json）があり、この PC の手のアイコンを zip のものに置き換えた */
+  iconsReplaced: boolean;
+  /** v3.15.0：書き出し：画像が無い・読めないので入れなかった枠の数 */
+  iconsSkipped: number;
+  /** v3.15.0：歌詞（書き出し：入れた曲の数。読み込み：この PC のライブラリにあって入れた曲の数） */
+  lyrics: number;
+  /** v3.15.0：読み込み：歌詞のうち、この PC のライブラリに無かった曲の数 */
+  lyricsMissing: number;
+  /** v3.15.0：書き出し：決まりに合わない歌詞があったので、その歌詞を入れなかった曲の数 */
+  lyricsSkipped: number;
+  /** v3.15.0（検査 1 回目 N2）：書き出し：置き場所がリンク・読めないので、その欄を入れなかった（読み込んでも、その欄はその PC のまま） */
+  skinsUnreadable: boolean;
+  iconsUnreadable: boolean;
+  avatarsUnreadable: boolean;
 }
 
 export interface AppInfo {

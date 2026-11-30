@@ -28,11 +28,14 @@
 //! - 書き出しも `files_lock` を持つ（作る・消す・置き換えと行き違って、読めない・一部が欠けた zip にならないように）
 //! - 入れ替えの2回の名前の変えの間でアプリが落ちると、`avatars\` が無く、前の立ち絵は `avatars-staging\replaced-<印>` にだけある。
 //!   次の起動で、`avatars\` を作る前（lib.rs の `prepare_data_dirs`）と掃除（`clean_staging`）の頭で、`recover_interrupted` が戻す（戻してから `avatars-staging\` を消す）
+//!
+//! v3.15.0：入れ替えの作り（一時の場所・退ける・名前の変えのやり直し・戻す・起動のときの戻し）を `settings::swap` に切り出し、
+//! スキン（`skins::package::backup`）と手で入れたアイコン（`skins::icons::backup`）と共有した。立ち絵の決まりは変えていない
 
 use serde::{Deserialize, Serialize};
 
 use super::*;
-use crate::settings::zip;
+use crate::settings::{swap, zip};
 
 /// 目録の名前（立ち絵の欄があるかの目印）
 pub const INDEX_ENTRY: &str = "avatars/index.json";
@@ -63,33 +66,14 @@ fn invalid(why: impl std::fmt::Display) -> AppError {
     AppError::new(ErrorKind::SettingsAvatarsInvalid, why.to_string())
 }
 
-/// この PC の立ち絵の置き場所の側の理由で断る（リンク・名前を変えられない）。zip は悪くない
-fn folder_error(why: impl std::fmt::Display) -> AppError {
-    AppError::new(ErrorKind::SettingsAvatarsFolder, why.to_string())
+/// 入れ替える場所（v3.15.0：入れ替えの作りは settings::swap に切り出し、スキン・手で入れたアイコンと共有する）
+fn place(dirs: &Dirs) -> swap::Place<'_> {
+    swap::Place { live: &dirs.avatars, staging: &dirs.avatar_staging, label: "avatars", folder_kind: ErrorKind::SettingsAvatarsFolder }
 }
 
-/// 名前を変える。使われていて失敗したら（エクスプローラー・ウイルス対策ソフトが一瞬掴んだなど）、`RENAME_WAIT` ずつ待って
-/// `RENAME_TRIES` 回までやり直す。無い・行き先が在る、はやり直さない
-pub(crate) fn rename_retrying(from: &Path, to: &Path) -> std::io::Result<()> {
-    let mut last = None;
-    for i in 0..RENAME_TRIES {
-        match fs::rename(from, to) {
-            Ok(()) => return Ok(()),
-            Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::AlreadyExists) => return Err(e),
-            Err(e) => {
-                if i + 1 < RENAME_TRIES {
-                    std::thread::sleep(RENAME_WAIT);
-                }
-                last = Some(e);
-            }
-        }
-    }
-    Err(last.unwrap_or_else(|| std::io::Error::other("rename")))
-}
-
-/// 名前を変えるやり直しの数と間（合わせて約 1.4 秒。設定の書く鍵を持っている間なので長くしない）
-pub(crate) const RENAME_TRIES: u32 = 8;
-pub(crate) const RENAME_WAIT: std::time::Duration = std::time::Duration::from_millis(200);
+/// 名前を変えるやり直し（v3.15.0 で settings::swap へ移した。テストと前の呼び名のために残す）
+#[cfg(test)]
+pub(crate) use crate::settings::swap::{RENAME_TRIES, RENAME_WAIT};
 
 fn in_avatar(id: &str, e: AppError) -> AppError {
     invalid(format!("{}: {:?}: {}", names::shown_name(id), e.kind, e.detail))
@@ -107,6 +91,9 @@ pub struct Exported {
     pub count: usize,
     /// 読めないので入れなかった立ち絵の数
     pub skipped: usize,
+    /// v3.15.0（検査 1 回目 N2）：`avatars\` がリンク・読めないので、目録を置かなかった（読み込む PC の立ち絵に触らない zip になる。
+    /// 3.14.0 は「0 体」の目録を置いていたので、読み込んだ PC の立ち絵が全部消えた）
+    pub unreadable: bool,
 }
 
 /// zip に入れるときのファイル名（`<状態>.<形式>`。差し替えた絵の印は外す）
@@ -121,6 +108,10 @@ fn zip_file(slot: Slot, stored: &str) -> Option<String> {
 pub fn export_entries(dirs: &Dirs, budget: u64) -> AppResult<Exported> {
     // 作る・消す・置き換えと行き違わないよう、画像を読み終えるまで鍵を持つ（v3.14.0 の直し）
     let _f = files_lock();
+    if !swap::listable(&dirs.avatars) {
+        tracing::warn!("settings export: the avatars folder is a link or cannot be read; avatars were not exported");
+        return Ok(Exported { entries: vec![], count: 0, skipped: 0, unreadable: true });
+    }
     let mut rows = vec![];
     let mut files: Vec<(String, PathBuf)> = vec![];
     let mut skipped = 0;
@@ -176,7 +167,7 @@ pub fn export_entries(dirs: &Dirs, budget: u64) -> AppResult<Exported> {
         let data = package::read_capped(&path, images::MAX_IMAGE_BYTES)?;
         entries.push(zip::Entry { name, data });
     }
-    Ok(Exported { entries, count: doc.avatars.len(), skipped })
+    Ok(Exported { entries, count: doc.avatars.len(), skipped, unreadable: false })
 }
 
 /// 確かめた zip の立ち絵1体（まだどこにも書いていない）
@@ -277,130 +268,28 @@ fn is_folder_entry(e: &zip::Entry) -> bool {
 
 /// 置き換える前の確かめ（書く前に呼ぶ）：`avatars\`・`avatars-staging\` がリンクなら断る。`avatars` がフォルダでないものなら断る
 pub fn check_target(dirs: &Dirs) -> AppResult<()> {
-    for (p, what) in [(&dirs.avatars, "avatars"), (&dirs.avatar_staging, "avatars-staging")] {
-        match fs::symlink_metadata(p) {
-            Ok(m) if package::is_reparse(&m) => return Err(folder_error(format!("{what} folder is a link"))),
-            Ok(m) if !m.is_dir() => return Err(folder_error(format!("{what} is not a folder"))),
-            _ => {}
-        }
-    }
-    Ok(())
-}
-
-fn fresh(dir: &Path, head: &str) -> PathBuf {
-    loop {
-        let p = dir.join(format!("{head}-{}", package::new_token()));
-        if fs::symlink_metadata(&p).is_err() {
-            return p;
-        }
-    }
-}
-
-/// 退けた前の立ち絵の置き場所の名前：`replaced-<退けた時刻（ミリ秒・20 桁）>-<印>`。戻すときは名前の順（時刻の順）で選ぶ
-fn replaced_name(staging: &Path) -> PathBuf {
-    let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
-    fresh(staging, &format!("replaced-{at:020}"))
-}
-
-/// `replaced-<時刻>-<印>` の時刻（形の違う名前は None。戻す候補ではいちばん古い扱い）
-fn replaced_time(name: &str) -> Option<u64> {
-    let (at, token) = name.strip_prefix("replaced-")?.split_once('-')?;
-    (at.len() == 20 && package::valid_token(token)).then(|| at.parse().ok()).flatten()
+    place(dirs).check()
 }
 
 /// 置き換えたあとの、退けた前の立ち絵。手放すと消す（呼び出し側が設定と DB を書き終えてから）。
-/// 設定や DB を書けなかったときは `rollback` で前の立ち絵に戻す
-pub struct ReplacedAvatars {
-    avatars: PathBuf,
-    staging: PathBuf,
-    /// 退けた前の `avatars\`（前に無かったときは None）
-    old: Option<PathBuf>,
-    done: bool,
-}
-
-impl ReplacedAvatars {
-    /// 置き換えを戻す（入れた zip の立ち絵を退けて消し、前の立ち絵を戻す）。戻せなかったら false（ログに書く）
-    pub fn rollback(mut self) -> bool {
-        self.done = true;
-        let _f = files_lock();
-        let away = fresh(&self.staging, "rolled-back");
-        let moved = match fs::symlink_metadata(&self.avatars) {
-            Err(_) => true,
-            Ok(_) => rename_retrying(&self.avatars, &away).is_ok(),
-        };
-        let back = moved
-            && match &self.old {
-                Some(old) => rename_retrying(old, &self.avatars).is_ok(),
-                None => true,
-            };
-        if !back {
-            tracing::warn!("settings import: avatars could not be put back after a failure");
-        }
-        let _ = fs::remove_dir_all(&away);
-        back
-    }
-}
-
-impl Drop for ReplacedAvatars {
-    fn drop(&mut self) {
-        if self.done {
-            return;
-        }
-        if let Some(old) = &self.old {
-            if let Err(e) = fs::remove_dir_all(old) {
-                // 残っても、次の起動で avatars-staging ごと消す（`clean_staging`）
-                tracing::warn!("settings import: the replaced avatars could not be removed yet: {e}");
-            }
-        }
-    }
-}
-
-impl std::fmt::Debug for ReplacedAvatars {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ReplacedAvatars").field("had_old", &self.old.is_some()).finish()
-    }
-}
+/// 設定や DB を書けなかったときは `rollback` で前の立ち絵に戻す（v3.15.0：作りは settings::swap::Replaced と共有）
+pub type ReplacedAvatars = swap::Replaced;
 
 /// zip の立ち絵で `avatars\` を丸ごと置き換える。全部を一時の場所に書いて読み込んで確かめてから入れ替えるので、
 /// どこで失敗しても前の立ち絵が残る（一時の場所は消す）
 pub fn replace_all(dirs: &Dirs, planned: &Planned) -> AppResult<ReplacedAvatars> {
     let _f = files_lock();
-    check_target(dirs)?;
-    let staging = staging_root(dirs)?.to_path_buf();
-    let set = fresh(&staging, "import");
-    fs::create_dir(&set).map_err(|e| AppError::from_io(&e, &set))?;
+    let pl = place(dirs);
+    pl.check()?;
+    let set = pl.new_set()?;
     if let Err(e) = write_set(dirs, &set, planned) {
         let _ = fs::remove_dir_all(&set);
         return Err(e);
     }
-    // 入れ替え：今の avatars\ を退けてから、書いたものを avatars\ へ
-    let old = match fs::symlink_metadata(&dirs.avatars) {
-        Err(_) => None,
-        Ok(_) => {
-            let old = replaced_name(&staging);
-            if let Err(e) = rename_retrying(&dirs.avatars, &old) {
-                let _ = fs::remove_dir_all(&set);
-                return Err(folder_error(format!("the avatars folder could not be moved (in use?): {}", AppError::from_io(&e, Path::new("avatars")).detail)));
-            }
-            Some(old)
-        }
-    };
-    #[cfg(test)]
-    if tests::stop_between_renames() {
-        // テスト用：2回の名前の変えの間でアプリが落ちた形を、そのまま残して返す（片付けない）
-        return Err(folder_error("stopped between the renames (test)"));
-    }
-    if let Err(e) = rename_retrying(&set, &dirs.avatars) {
-        if let Some(o) = &old {
-            if rename_retrying(o, &dirs.avatars).is_err() {
-                tracing::warn!("settings import: avatars could not be put back after a failed replace");
-            }
-        }
-        let _ = fs::remove_dir_all(&set);
-        return Err(folder_error(format!("the new avatars could not be moved in: {}", AppError::from_io(&e, Path::new("avatars")).detail)));
-    }
+    // 入れ替え：今の avatars\ を退けてから、書いたものを avatars\ へ（戻すときは同じ鍵を持つ）
+    let r = pl.swap_in(&set, Some(files_lock))?;
     tracing::info!("settings import: avatars replaced ({} from the zip)", planned.len());
-    Ok(ReplacedAvatars { avatars: dirs.avatars.clone(), staging, old, done: false })
+    Ok(r)
 }
 
 /// 一時の場所 `set` に、zip の立ち絵を作るときと同じ形で書き、読み込んで確かめる。
@@ -428,59 +317,16 @@ fn write_set(dirs: &Dirs, set: &Path, planned: &Planned) -> AppResult<()> {
 
 /// 入れ替えの途中で落ちたあとの戻し（起動のとき。**`avatars\` を作るより前**に呼ぶ（作ったあとでは「ある」になって戻せない）。`avatars-staging\` を消す前に呼ぶ）。`avatars\` が無く、退けた前の立ち絵
 /// （`avatars-staging\replaced-<印>`）があれば、いちばん新しいものを `avatars\` へ戻す。戻したら true。
-/// `avatars\` があれば何もしない（入れ替えが済んでいる。退けたものは掃除で消える）。リンクは戻さない（辿らない）
+/// `avatars\` があれば何もしない（入れ替えが済んでいる。退けたものは掃除で消える）。リンクは戻さない（辿らない）。決まりは settings::swap
 pub fn recover_interrupted(dirs: &Dirs) -> bool {
     let _f = files_lock();
-    if fs::symlink_metadata(&dirs.avatars).is_ok() {
-        return false;
-    }
-    match fs::symlink_metadata(&dirs.avatar_staging) {
-        Ok(m) if m.is_dir() && !package::is_reparse(&m) => {}
-        _ => return false,
-    }
-    let Ok(rd) = fs::read_dir(&dirs.avatar_staging) else { return false };
-    // 選ぶのは名前の順でいちばん新しいもの（名前に退けた時刻を入れてある。更新時刻は、前の退け残しを消しかけて進むことがあるので使わない）
-    let mut found: Vec<(u64, String, PathBuf)> = rd
-        .flatten()
-        .filter_map(|e| {
-            let name = e.file_name().to_str()?.to_string();
-            if !name.starts_with("replaced-") {
-                return None;
-            }
-            // 形の違う名前（このアプリが書く形でないもの）は時刻 0（いちばん古い）として、ほかに無いときだけ戻す
-            let at = replaced_time(&name).unwrap_or(0);
-            let m = fs::symlink_metadata(e.path()).ok()?;
-            (m.is_dir() && !package::is_reparse(&m)).then(|| (at, name, e.path()))
-        })
-        .collect();
-    found.sort();
-    let Some((_, _, newest)) = found.pop() else { return false };
-    match rename_retrying(&newest, &dirs.avatars) {
-        Ok(()) => {
-            tracing::warn!("avatars were put back after an interrupted settings import");
-            true
-        }
-        Err(e) => {
-            tracing::warn!("avatars could not be put back after an interrupted settings import: {e}");
-            false
-        }
-    }
+    swap::recover_interrupted(&dirs.avatars, &dirs.avatar_staging, "avatars")
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::cell::Cell;
-
-    thread_local! {
-        static STOP: Cell<bool> = const { Cell::new(false) };
-    }
-
-    /// テスト用：この糸（スレッド）の次の置き換えを、2回の名前の変えの間で止める
+    /// テスト用：この糸（スレッド）の次の立ち絵の置き換えを、2回の名前の変えの間で止める
     pub(crate) fn stop_between_renames_next() {
-        STOP.with(|s| s.set(true));
-    }
-
-    pub(super) fn stop_between_renames() -> bool {
-        STOP.with(|s| s.replace(false))
+        crate::settings::swap::tests::stop_between_renames_next("avatars");
     }
 }

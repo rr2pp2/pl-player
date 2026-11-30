@@ -13,7 +13,7 @@ import type { AppInfo, BackupReport, FolderEntry } from "../ipc/types";
 import { libraryVersion } from "../stores/library";
 import { notify } from "../stores/notices";
 import { lyricsOnlineOn, settings, updateSettings } from "../stores/settings";
-import { importLyricsInbox, lastInboxReport, openLyricsInbox } from "../stores/lyrics";
+import { importLyricsInbox, lastInboxReport, openLyricsInbox, reloadLyrics } from "../stores/lyrics";
 import { cancelLyricsFetch, lyricsFetch, lyricsFetchOne, lyricsFetchRunning, startLyricsFetch } from "../stores/lyricsFetch";
 import { backupReportTexts, inboxReportText, legacyRereadConfirm, settingsBackupHint, settingsImportConfirm, legacyRereadDoneText, legacyRereadProgressText, lyricsFetchAbortMessage, lyricsFetchProgressText } from "../messages/ja";
 import { cancelLegacyReread, legacyReread, legacyRereadRunning, startLegacyReread } from "../stores/legacyReread";
@@ -351,8 +351,11 @@ function report(r: BackupReport | null, kind: "export" | "import") {
   if (!r) return;
   // v3.14.0：文は messages/ja.ts の backupReportTexts（立ち絵の数・手で直した印の数を足した）
   for (const n of backupReportTexts(r, kind)) notify(n);
-  // 立ち絵を置き換えたら、設定の「着せ替え」の立ち絵の一覧を読み直す（一覧はこの数が変わると読み直す）
-  if (kind === "import" && r.avatarsReplaced) bumpSkinList();
+  // 立ち絵を置き換えたら、設定の「着せ替え」の立ち絵の一覧を読み直す（一覧はこの数が変わると読み直す）。
+  // v3.15.0：スキンを置き換えたときも（スキンの一覧と、スキンの立ち絵のカード）
+  if (kind === "import" && (r.avatarsReplaced || r.skinsReplaced)) bumpSkinList();
+  // v3.15.0：歌詞を入れたら、出している歌詞を読み直す（今の曲に入ったかもしれないため）
+  if (kind === "import" && r.lyrics > 0) void reloadLyrics();
 }
 
 export function SettingsView() {
@@ -701,7 +704,8 @@ export function SettingsView() {
                   <button
                     className="btn"
                     onClick={async () => {
-                      // v3.14.0：zip に立ち絵があれば、この PC の立ち絵を全部消して置き換える（戻せない）ので、危険な確認にした
+                      // v3.14.0：zip に立ち絵があれば、この PC の立ち絵を全部消して置き換える（戻せない）ので、危険な確認にした。
+                      // v3.15.0：スキン・手で入れたアイコンも置き換え、歌詞は上書きする（確認の文に足した）
                       const ok = await confirmDialog(settingsImportConfirm.title, settingsImportConfirm.body, settingsImportConfirm.ok, true);
                       if (ok) api.settingsImport().then((r) => report(r, "import")).catch((e) => notify({ level: "error", error: e }));
                     }}

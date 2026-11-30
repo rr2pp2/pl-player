@@ -1644,11 +1644,12 @@ test("v3.11.0：保存は Rust の窓口だけ・画面から来た設定の保�
   assert.ok(/pub fn reset_look[\s\S]*?let r = reset\(app\);\s*remove_icon_files_if_cleared\(&state\);/.test(rt));
   // ファイルを置くのと設定に書くのは files_lock の中で一続き
   assert.ok(/icons::write\(&dirs\(&state\), &prepared\)\.map_err\(icons::for_screen\)\?;\s*update_settings\(/.test(rt));
-  // 設定のバックアップ：選択は入れて読み込む（項目の無い zip ではこの PC のまま）、画像は入れない
+  // 設定のバックアップ：選択は入れて読み込む（項目の無い zip ではこの PC のまま）。v3.15.0 から画像も入れる（画像の目録 icons/index.json の
+  // ある zip では、目録のとおりに置き換える。目録が選択より先）。取り出す名前に icons/ が入る
   const backup = read("../src-tauri/src/settings/backup.rs");
   assert.ok(backup.includes('skin_field_in_zip(entries, "icons")'));
-  assert.ok(backup.includes("if let Some(i) = zip_icons {"));
-  assert.ok(/fn wanted\(name: &str\) -> bool \{[\s\S]*?\}/.exec(backup)![0].indexOf("icons") < 0);
+  assert.ok(backup.includes("if let Some(i) = zip_icon_set.or(zip_icons) {"));
+  assert.ok(/fn wanted\(name: &str\) -> bool \{[\s\S]*?\n\}/.exec(backup)![0].includes("name.starts_with(icon_zip::PREFIX)"));
   // 置き場所は icons\<名前>\<状態>.<形式>。画面が読めるのは icons の下（icons-staging は読めない）
   const conf = JSON.parse(read("../src-tauri/tauri.conf.json"));
   assert.ok(conf.app.security.assetProtocol.scope.includes("$APPDATA/icons/**"));

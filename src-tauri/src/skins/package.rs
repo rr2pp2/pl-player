@@ -182,6 +182,15 @@ pub struct Installed {
     pub assets: BTreeMap<String, AssetInfo>,
 }
 
+/// v3.15.0：`skins\` の中を作る（`commit`）・消す（`delete`）・書き出す（`export`・設定のバックアップ）・丸ごと置き換える
+/// （設定の読み込み。`backup::replace_all`）間に持つ鍵。鍵の中では設定の書く鍵（`AppState::settings_write`）を取らない
+/// （設定の読み込みは settings_write → この鍵 の順で取るので、逆に取らない。使っているスキンを消すときの「既定に戻す」は、鍵の外で先に済ませる）
+static FILES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub(crate) fn files_lock() -> std::sync::MutexGuard<'static, ()> {
+    FILES.lock().unwrap_or_else(|p| p.into_inner())
+}
+
 /// zip の読み方（settings::zip。設定の書き出しと共有）の文には、zip の中の名前がそのまま入る。ここで `skin_error` に通す
 fn fault(f: ZipFault) -> AppError {
     match f {
@@ -283,14 +292,24 @@ pub fn valid_token(t: &str) -> bool {
 /// zip のファイルを読んで確かめ、一時の場所に置く（正式の場所には触らない）。
 /// 読めないときの文には zip のファイルのパスが入る（ダウンロードしたファイルの名前に U+202E などが入りうる）ので、これも `guard` に通す
 pub fn inspect_zip(zip_path: &Path, dirs: &Dirs, app_version: &str) -> AppResult<(Inspection, Staged)> {
-    let bytes = guard(read_capped(zip_path, limits::MAX_ZIP_BYTES)).map_err(|e| {
-        if e.kind == ErrorKind::SkinTooLarge {
-            too_large(format!("zip is larger than {} bytes", limits::MAX_ZIP_BYTES))
-        } else {
-            e
+    let bytes = match guard(read_capped(zip_path, limits::MAX_ZIP_BYTES)) {
+        Ok(b) => b,
+        Err(e) if e.kind == ErrorKind::SkinTooLarge => {
+            // v3.15.0：設定のバックアップは 25MB を超えることがある。設定の zip の上限まで読み直して、設定の目印があればそう知らせる
+            if read_capped(zip_path, zip::MAX_ZIP_BYTES).map(|big| crate::settings::backup::is_backup_zip(&big)).unwrap_or(false) {
+                return Err(settings_zip_error());
+            }
+            return Err(too_large(format!("zip is larger than {} bytes", limits::MAX_ZIP_BYTES)));
         }
-    })?;
+        Err(e) => return Err(e),
+    };
     inspect_bytes(&bytes, dirs, app_version)
+}
+
+/// v3.15.0：選んだ zip が設定のバックアップだったとき（「設定」→「アプリ」の「読み込む…」から開くよう、画面の文だけで知らせる。詳しいところは無い）
+fn settings_zip_error() -> AppError {
+    tracing::warn!("skin import refused: the zip is a settings backup");
+    AppError::new(ErrorKind::SkinZipIsSettings, String::new())
 }
 
 struct FileEntry {
@@ -306,6 +325,11 @@ pub fn inspect_bytes(bytes: &[u8], dirs: &Dirs, app_version: &str) -> AppResult<
 
 /// 網（`guard`）を通さない本体。テストは、作る箇所ごとに `shown` を通していること（網に頼っていないこと）をこちらで確かめる
 pub(crate) fn inspect_bytes_unguarded(bytes: &[u8], dirs: &Dirs, app_version: &str) -> AppResult<(Inspection, Staged)> {
+    // v3.15.0：設定のバックアップの目印（manifest.json が設定の形で読める）があれば、スキンの決まりで断る前に、それを知らせる
+    // （前はスキンの決まりの長い文と `unknown file: manifest.json` が出て、何が起きたか分からなかった）
+    if crate::settings::backup::is_backup_zip(bytes) {
+        return Err(settings_zip_error());
+    }
     if bytes.len() as u64 > limits::MAX_ZIP_BYTES {
         return Err(too_large(format!("zip is larger than {} bytes", limits::MAX_ZIP_BYTES)));
     }
@@ -560,6 +584,7 @@ pub(crate) fn write_new(dir: &Path, rel: &str, data: &[u8]) -> AppResult<()> {
 
 /// 確認が済んだスキンを正式の場所（skins\<id>）へ移す。同じ id があれば上書きしない
 pub fn commit(staged: &Staged, dirs: &Dirs, app_version: &str) -> AppResult<SkinSummary> {
+    let _f = files_lock();
     if !staged.dir.is_dir() {
         return Err(skin_error(ErrorKind::SkinImportExpired, from_skin(&staged.token)));
     }
@@ -587,8 +612,10 @@ pub fn discard(staged: &Staged) {
     let _ = fs::remove_dir_all(&staged.dir);
 }
 
-/// 一時の場所を全部消す（起動のとき。前に取り込みの途中で終わったものの残り）
+/// 一時の場所を全部消す（起動のとき。前に取り込みの途中で終わったものの残り）。
+/// v3.15.0：設定の読み込みのスキンの入れ替えの途中で落ちていたら、消す前に前のスキンを戻す（`backup::recover_interrupted`）
 pub fn clean_staging(dirs: &Dirs) {
+    backup::recover_interrupted(dirs);
     if fs::symlink_metadata(&dirs.staging).map(|m| !is_reparse(&m)).unwrap_or(false) {
         let _ = fs::remove_dir_all(&dirs.staging);
     }
@@ -794,6 +821,7 @@ pub fn delete(dirs: &Dirs, id: &str) -> AppResult<()> {
     if id == names::BUILTIN_ID {
         return Err(skin_error(ErrorKind::SkinBuiltinReadonly, from_skin(id)));
     }
+    let _f = files_lock();
     let dir = skin_dir(dirs, id)?;
     fs::remove_dir_all(&dir).map_err(|e| AppError::from_io(&e, &dir))
 }
@@ -803,14 +831,26 @@ pub fn export(dirs: &Dirs, id: &str, dest: &Path, app_version: &str) -> AppResul
     if id == names::BUILTIN_ID {
         return Err(skin_error(ErrorKind::SkinBuiltinReadonly, from_skin(id)));
     }
+    let _f = files_lock();
     let inst = load(dirs, id, app_version)?;
-    let mut entries = vec![zip::Entry { name: "skin.json".into(), data: inst.manifest_bytes.clone() }];
-    for rel in inst.roles.keys() {
-        let f = safe_file(&inst.dir, rel)?;
-        entries.push(zip::Entry { name: rel.clone(), data: read_capped(&f, images::MAX_IMAGE_BYTES)? });
-    }
+    let entries = export_entries(&inst)?;
     let bytes: u64 = entries.iter().map(|e| e.data.len() as u64).sum();
     let mut f = fs::File::create(dest).map_err(|e| AppError::from_io(&e, dest))?;
     zip::write(&mut f, &entries).map_err(|e| AppError::from_io(&e, dest))?;
     Ok(ExportReport { files: entries.len(), bytes })
 }
+
+/// スキンの zip に入れる項目（skin.json と、それが使う画像だけ。アプリが作った derived\ は入れない）。
+/// v3.15.0：「書き出す…」と設定のバックアップ（`backup`）で共有する
+pub(crate) fn export_entries(inst: &Installed) -> AppResult<Vec<zip::Entry>> {
+    let mut entries = vec![zip::Entry { name: "skin.json".into(), data: inst.manifest_bytes.clone() }];
+    for rel in inst.roles.keys() {
+        let f = safe_file(&inst.dir, rel)?;
+        entries.push(zip::Entry { name: rel.clone(), data: read_capped(&f, images::MAX_IMAGE_BYTES)? });
+    }
+    Ok(entries)
+}
+
+/// v3.15.0：設定のバックアップ（zip）に入れるスキン（書き出し・確かめ・置き換え）
+#[path = "skins_backup.rs"]
+pub mod backup;
