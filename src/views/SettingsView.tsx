@@ -15,7 +15,7 @@ import { notify } from "../stores/notices";
 import { lyricsOnlineOn, settings, updateSettings } from "../stores/settings";
 import { importLyricsInbox, lastInboxReport, openLyricsInbox } from "../stores/lyrics";
 import { cancelLyricsFetch, lyricsFetch, lyricsFetchOne, lyricsFetchRunning, startLyricsFetch } from "../stores/lyricsFetch";
-import { inboxReportText, legacyRereadConfirm, legacyRereadDoneText, legacyRereadProgressText, lyricsFetchAbortMessage, lyricsFetchProgressText } from "../messages/ja";
+import { backupReportTexts, inboxReportText, legacyRereadConfirm, settingsBackupHint, settingsImportConfirm, legacyRereadDoneText, legacyRereadProgressText, lyricsFetchAbortMessage, lyricsFetchProgressText } from "../messages/ja";
 import { cancelLegacyReread, legacyReread, legacyRereadRunning, startLegacyReread } from "../stores/legacyReread";
 import type { LyricsFetchMode } from "../ipc/types";
 import { useStore } from "../stores/store";
@@ -25,6 +25,7 @@ import { HotkeyEditor, ShortcutEditor } from "../components/ShortcutEditor";
 import { confirmDialog } from "../components/Modal";
 import { IconFolder, IconFolderPlus, IconImage, IconRefresh, IconTrash, IconX } from "../components/Icons";
 import { SkinsSection } from "./SettingsSkins";
+import { bumpSkinList } from "../stores/skin";
 import { SettingsTabs } from "./SettingsTabs";
 import { createStore } from "../stores/store";
 import { mergeTabOrder, PLAYER_BUTTONS, playerButtonShown, SIDEBAR_ITEMS, sidebarItemShown } from "../layout/visibility";
@@ -348,20 +349,10 @@ function DeviceField() {
 
 function report(r: BackupReport | null, kind: "export" | "import") {
   if (!r) return;
-  if (kind === "export") {
-    notify({ level: "info", text: `設定を書き出しました（プレイリスト${r.playlists}件・お気に入り${r.favorites}曲・フォルダ${r.folders}件）` });
-  } else {
-    notify({ level: "info", text: `設定を読み込みました（プレイリスト${r.playlists}件・フォルダ${r.folders}件）` });
-    if (r.foldersRejected > 0)
-      notify({ level: "error", text: `ネットワーク上の場所なので、ライブラリのフォルダ ${r.foldersRejected} 件を入れませんでした。` });
-    if (r.backgroundRejected) notify({ level: "error", text: "背景画像は画像として読めなかったので、読み込みませんでした。" });
-    const miss = r.playlistTracksMissing + r.favoritesMissing;
-    if (miss > 0)
-      notify({
-        level: "error",
-        text: `この PC のライブラリに見つからない曲が ${miss} 件ありました（プレイリスト ${r.playlistTracksMissing}・お気に入り ${r.favoritesMissing}）。曲の場所が違う可能性があります。`,
-      });
-  }
+  // v3.14.0：文は messages/ja.ts の backupReportTexts（立ち絵の数・手で直した印の数を足した）
+  for (const n of backupReportTexts(r, kind)) notify(n);
+  // 立ち絵を置き換えたら、設定の「着せ替え」の立ち絵の一覧を読み直す（一覧はこの数が変わると読み直す）
+  if (kind === "import" && r.avatarsReplaced) bumpSkinList();
 }
 
 export function SettingsView() {
@@ -710,18 +701,15 @@ export function SettingsView() {
                   <button
                     className="btn"
                     onClick={async () => {
-                      const ok = await confirmDialog(
-                        "設定を読み込む",
-                        "テーマ・背景・UI 設定・ショートカットは読み込んだ内容で置き換わります。プレイリストは追加し、お気に入りは印を足します。「歌詞をネットから取る」と「ごみ箱へ移す」ボタンは、読み込んだ内容にかかわらずオフになります（使うときは、この画面でオンにしてください）。",
-                        "読み込むファイルを選ぶ",
-                      );
+                      // v3.14.0：zip に立ち絵があれば、この PC の立ち絵を全部消して置き換える（戻せない）ので、危険な確認にした
+                      const ok = await confirmDialog(settingsImportConfirm.title, settingsImportConfirm.body, settingsImportConfirm.ok, true);
                       if (ok) api.settingsImport().then((r) => report(r, "import")).catch((e) => notify({ level: "error", error: e }));
                     }}
                   >
                     読み込む…
                   </button>
                 </span>
-                <span className="hint">対象：テーマ・背景・UI 設定・ショートカット・プレイリスト・お気に入り・ライブラリ設定（1つの zip）。歌詞とスキンは入りません（着せ替えの選択は、読み込んでも今のまま）。「歌詞をネットから取る」と「ごみ箱へ移す」ボタンは、読み込むと常にオフになります。隠した項目と設定のタブの並びは入ります。</span>
+                <span className="hint">{settingsBackupHint}</span>
               </div>
             </section>
 

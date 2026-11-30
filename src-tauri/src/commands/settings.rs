@@ -180,7 +180,8 @@ pub async fn settings_export(app: AppHandle, state: State<'_, AppState>) -> AppR
     };
     // v3.8.0：出力先の設定は Rust が DB に持つ。つまみを動かしている途中の値も入るよう、書き出す前に保存し直す
     state.controller.save_outputs();
-    Ok(Some(backup::export(&state.db, &state.settings(), &state.paths.bg_dir, &dest)?))
+    // v3.14.0：登録した立ち絵も入れる。この版の読み込みの上限を超えるなら、ファイルを作らずに断る
+    Ok(Some(backup::export(&state.db, &state.settings(), &state.paths.bg_dir, &crate::skins::runtime::dirs(&state), &dest)?))
 }
 
 /// 設定の読み込み
@@ -197,9 +198,11 @@ pub async fn settings_import(app: AppHandle, state: State<'_, AppState>) -> AppR
     };
     // v3.10.0：読み込み（この PC の着せ替えの設定を読んで zip の値と合わせ、DB に書く）と写しの置き換えを、書く人どうしの鍵の中で一続きにする。
     // 鍵の中は zip と DB を読み書きするだけ（出力先の取り込み・ホットキー・知らせは鍵の外）
-    let backup::Imported { settings, report, folders, outputs } = {
+    // v3.14.0：zip に立ち絵の欄があれば、この PC の立ち絵を zip のものに置き換える（鍵の中。全部を確かめてから入れ替え、設定・DB を書けなければ戻す）。
+    // 退けた前の立ち絵（replaced_avatars）は、画面の立ち絵を当て直してから手放して消す（使っている立ち絵を消すときと同じく、画面が絵を手放してから）
+    let backup::Imported { settings, report, folders, outputs, replaced_avatars } = {
         let _w = state.settings_write.lock().unwrap_or_else(|p| p.into_inner());
-        let imported = backup::import_full(&state.db, &src, &state.paths.bg_dir)?;
+        let imported = backup::import_full(&state.db, &src, &state.paths.bg_dir, &crate::skins::runtime::dirs(&state))?;
         *state.settings.lock().unwrap_or_else(|p| p.into_inner()) = imported.settings.clone();
         imported
     };
@@ -214,6 +217,8 @@ pub async fn settings_import(app: AppHandle, state: State<'_, AppState>) -> AppR
     let _ = app.emit(ev::LIBRARY, ());
     // v3.9.0：zip の「使う立ち絵」がこの PC に無い立ち絵・スキンなら「スキンの立ち絵」に戻し、画面の立ち絵を当て直す
     crate::skins::runtime::after_settings_import(&app);
+    // v3.14.0：画面の立ち絵を当て直したので、置き換える前の立ち絵のファイルを消す（消せなかった分は次の起動で消える）
+    drop(replaced_avatars);
     // 読み込んだライブラリのフォルダを取り込む（この PC にあるものだけ）。
     // v3.1.1：ネットワーク上の場所は backup::import が入れない。在るかの確かめは取り込みのスレッドの中で行う
     let folders: Vec<PathBuf> = folders.into_iter().map(|(p, _)| PathBuf::from(p)).collect();

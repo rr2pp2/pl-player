@@ -119,6 +119,14 @@ pub enum ErrorKind {
     TrackRemovedBeforeSave,
     /// 出力先の操作を断った（v3.8.0：出力先は3つまで・ほかの出力先で使っているデバイス・無い枠・範囲の外の値）。何も変えていない
     OutputInvalid,
+    /// 設定の読み込み（v3.14.0）：zip の立ち絵が1体でも確かめに落ちた（画像・名前・id・ファイル名・30 体を超える・目録が読めない）か、
+    /// この PC の立ち絵の置き場所がリンク。立ち絵は置き換えで全部入れ替わるので、zip 全体を断った。何も変えていない
+    SettingsAvatarsInvalid,
+    /// 設定の読み込み（v3.14.0）：この PC の立ち絵の置き場所（`avatars\`・`avatars-staging\`）がリンク・フォルダでない、
+    /// またはほかのアプリが使っていて入れ替えられなかった（やり直しても）。zip は悪くない。何も変えていない
+    SettingsAvatarsFolder,
+    /// 設定の書き出し（v3.14.0）：zip がこの版の読み込みの上限（96MB・4096 項目）を超えるので、書かなかった（立ち絵の画像と背景が大きい）
+    SettingsTooLarge,
     /// 上のどれにも当たらないもの（入力の誤りなど）
     Other,
 }
@@ -241,6 +249,9 @@ mod tests {
             ErrorKind::LibraryImportBusy,
             ErrorKind::TrackRemovedBeforeSave,
             ErrorKind::OutputInvalid,
+            ErrorKind::SettingsAvatarsInvalid,
+            ErrorKind::SettingsAvatarsFolder,
+            ErrorKind::SettingsTooLarge,
             ErrorKind::Other,
         ] {
             let code = serde_json::to_value(k).unwrap();

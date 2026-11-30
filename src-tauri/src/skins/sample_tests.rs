@@ -427,7 +427,8 @@ fn samples_are_ordinary_avatars() {
     assert_eq!(install_once(&db, &d), HANDLED);
 }
 
-/// 設定のバックアップ（zip）：印は zip に入らず、読み込んでも増えない・消えない。読み込んだあとの起動でも入れ直さない
+/// 設定のバックアップ（zip）：印は zip に入らず、読み込んでも増えない・消えない。読み込んだあとの起動でも入れ直さない。
+/// v3.14.0：立ち絵の画像は zip に入り、読み込むと置き換わる（A のくじらとペンギンが B に入る。B の印はそのままで、見本は足し直さない）
 #[test]
 fn settings_zip_does_not_touch_the_mark() {
     let bg = base("zip-bg");
@@ -435,26 +436,33 @@ fn settings_zip_does_not_touch_the_mark() {
     let a = mem_db("zip_a");
     let da = dirs("zip-a");
     let mut sa = store::load(&a);
-    both_added(install_at_start(&a, &da, true, &mut sa));
-    let (entries, _) = backup::export_entries(&a, &sa, &bg).unwrap();
+    let (ka, pa) = both_added(install_at_start(&a, &da, true, &mut sa));
+    let (entries, _) = backup::export_entries(&a, &sa, &bg, &da).unwrap();
     for e in &entries {
         let text = String::from_utf8_lossy(&e.data);
         assert!(!text.contains(MARK_KEY) && !text.contains("sampleAvatars"), "{}", e.name);
     }
-    // B：上げた人で見本を2つとも消した（印はある・立ち絵は無い）→ A の zip を読み込んでも印は同じ・戻らない
+    // B：上げた人で見本を2つとも消した（印はある・立ち絵は無い）→ A の zip を読み込んでも印は同じ・見本は足し直さない
     let b = mem_db("zip_b");
     let db_ = dirs("zip-b");
     let (kb, pb) = both_added(install_once(&b, &db_));
     avatars::delete(&db_, &kb).unwrap();
     avatars::delete(&db_, &pb).unwrap();
     let mark_b = mark_value(&b);
-    backup::import_entries(&b, &entries, &bg).unwrap();
+    backup::import_entries(&b, &entries, &bg, &db_).unwrap();
     assert_eq!(mark_value(&b), mark_b);
     assert_eq!(install_once(&b, &db_), HANDLED);
-    assert_eq!(avatars::count(&db_), 0);
+    // 入っているのは A の2体（同じ id。くじらを選んだ設定もそのまま使える）
+    let mut got: Vec<String> = avatars::list(&db_).into_iter().map(|x| x.id).collect();
+    got.sort();
+    let mut want = vec![ka.clone(), pa];
+    want.sort();
+    assert_eq!(got, want);
+    assert_eq!(store::load(&b).skin.avatar, format!("avatar:{ka}"));
     // C：まだ入れていない DB へ読み込んでも、印は付かない（読み込みは印を作らない。次の起動で上げた人として足す）
     let c = mem_db("zip_c");
-    backup::import_entries(&c, &entries, &bg).unwrap();
+    let dc = dirs("zip-c");
+    backup::import_entries(&c, &entries, &bg, &dc).unwrap();
     assert_eq!(mark_value(&c), None);
     // 印に似た名前を書き足した zip（settings.json の項目・別のファイル）でも、印は変わらない
     let mut forged = entries.clone();
@@ -465,9 +473,9 @@ fn settings_zip_does_not_touch_the_mark() {
         e.data = serde_json::to_vec(&v).unwrap();
     }
     forged.push(crate::settings::zip::Entry { name: format!("{MARK_KEY}.json"), data: b"{}".to_vec() });
-    backup::import_entries(&b, &forged, &bg).unwrap();
+    backup::import_entries(&b, &forged, &bg, &db_).unwrap();
     assert_eq!(mark_value(&b), mark_b);
-    backup::import_entries(&c, &forged, &bg).unwrap();
+    backup::import_entries(&c, &forged, &bg, &dc).unwrap();
     assert_eq!(mark_value(&c), None);
 }
 

@@ -10,6 +10,10 @@
 //! v3.13.1：設定の `read` が断る文に入れる zip の中の名前を、着せ替えと同じ見え方にした（`skins::names::shown_name`。
 //! 見えない文字・制御文字は `[U+XXXX]`、置き換えたあとで 195 文字を超えれば切って `…`）。3.13.0 までは名前をそのまま入れていて、
 //! U+202E や数万文字の名前がそのまま画面の知らせに出ていた。読む・断る決まりそのものは変えていない
+//!
+//! v3.14.0：設定の zip に立ち絵の画像が入るようになった（`avatars/…`）。`read` は、取り出す名前の項目がリンク・特殊なファイルの印
+//! （`skins::names::is_link_or_special`。スキンの取り込みと同じ判定）を持っていたら断る（このアプリが書く zip には付かない）。
+//! 書き出す前に、この版の `read` で読める大きさかを確かめる `written_size`（書く zip のバイト数）を足した
 
 use std::io::{Read, Write};
 
@@ -110,8 +114,15 @@ fn u32_at(b: &[u8], i: usize) -> Option<u32> {
 /// 中身は JSON と背景画像1枚（50MB まで）なので、これで足りる。展開後の合計もこれを超えない
 pub const MAX_ZIP_BYTES: u64 = 96 * 1024 * 1024;
 
-/// 中央ディレクトリに並べてよい項目の数（このアプリが書くのは6つ）
-const MAX_ENTRIES: usize = 4096;
+/// 中央ディレクトリに並べてよい項目の数（v3.13.1 までにこのアプリが書くのは7つまで。v3.14.0 から立ち絵の画像（30 体×2枚まで）と
+/// 立ち絵の目録・手で直した印で、多くて 70 ほど）
+pub const MAX_ENTRIES: usize = 4096;
+
+/// `write` が書く zip のバイト数（ローカルヘッダ 30＋名前＋中身、中央ディレクトリ 46＋名前、終わりの記録 22）。
+/// v3.14.0：書き出す前に、読み込みの上限（`MAX_ZIP_BYTES`）に収まるかを確かめるために使う（`write` と同じ数え方。テストで突き合わせる）
+pub fn written_size(entries: &[Entry]) -> u64 {
+    22 + entries.iter().map(|e| 30 + 46 + 2 * e.name.len() as u64 + e.data.len() as u64).sum::<u64>()
+}
 
 /// 読み込み。`want` が true を返す名前だけを取り出す（ほかは中身を写さない）。
 ///
@@ -164,6 +175,7 @@ fn read_limited<R: Read>(input: &mut R, want: &dyn Fn(&str) -> bool, max: u64) -
         if p + 46 > cd_end || u32_at(&b, p) != Some(0x0201_4b50) {
             return Err("zip: bad central directory".into());
         }
+        let made_by = u16_at(&b, p + 4).ok_or("zip: short")?;
         let method = u16_at(&b, p + 10).ok_or("zip: short")?;
         let crc = u32_at(&b, p + 16).ok_or("zip: short")?;
         let csize = u32_at(&b, p + 20).ok_or("zip: short")? as usize;
@@ -171,6 +183,7 @@ fn read_limited<R: Read>(input: &mut R, want: &dyn Fn(&str) -> bool, max: u64) -
         let name_len = u16_at(&b, p + 28).ok_or("zip: short")? as usize;
         let extra_len = u16_at(&b, p + 30).ok_or("zip: short")? as usize;
         let comment_len = u16_at(&b, p + 32).ok_or("zip: short")? as usize;
+        let external_attr = u32_at(&b, p + 38).ok_or("zip: short")?;
         let local = u32_at(&b, p + 42).ok_or("zip: short")? as usize;
         if p + 46 + name_len > cd_end {
             return Err("zip: bad central directory".into());
@@ -217,6 +230,10 @@ fn read_limited<R: Read>(input: &mut R, want: &dyn Fn(&str) -> bool, max: u64) -
         }
         if picked.iter().any(|(n, ..)| *n == name) {
             return Err(format!("zip: duplicate entry: {shown}"));
+        }
+        // v3.14.0：取り出す項目がリンク・特殊なファイルの印を持っていたら断る（中身は写すだけでリンクは作らないが、スキンの取り込みと同じく受けない）
+        if crate::skins::names::is_link_or_special(made_by, external_attr) {
+            return Err(format!("zip: link or special file: {shown}"));
         }
         picked.push((name, crc, data_start, data_end));
     }

@@ -2024,7 +2024,11 @@ test("v3.13.1：立ち絵のカードの名前は2行まで、名前と説明を
   assert.ok(body(1, 2) <= 96, String(body(1, 2)));
   // 3.13.0 のように名前を切らないと（2行の名前に2行の説明・3行の名前）、96px を超えてカードが高くなる（行の数を決める理由）
   assert.ok(body(2, 2) > 96 && body(3, 1) > 96);
-  assert.equal(96 + 9 * 2 + 1 * 2, 116);
+  // カードの高さ 116px は、絵の枠の高さ＋カードの内側と縁（v3.14.0：数字の書き写しをやめ、CSS から読む）
+  const card = rulesFor(base, ".skin-card");
+  const previewH = Number(/height:(\d+)px/.exec(rulesFor(base, ".avatar-card.avatar-card-preview"))![1]);
+  assert.equal(previewH, 96);
+  assert.equal(previewH + Number(/padding:(\d+)px/.exec(card)![1]) * 2 + Number(/border:(\d+)pxsolid/.exec(card)![1]) * 2, 116, card);
   // 決まった文の説明は、名前が1行のカードでは切れない：格子が 280px 以上のとき（右の列 178px 以上）は、全角 12px で数えても2行に入る
   // （格子がそれより狭いときは、headless の Chromium で測った値を仕様に書いた。250px 以上で切れない）
   const rows = avatarRows({ skins: [], avatars: [{ id: "00000000000000ab", name: "Pose", preview: null, playingPreview: null, stoppedPreview: null, hasStopped: false, animated: false, broken: null }], max: 30 }, null, false);
@@ -2109,11 +2113,48 @@ test("v3.13.1：空白の無い長い名前も行の途中で折って2行の「
     assert.ok(rulesFor(css, ".skin-actions.btn").includes("height:28px") && rulesFor(css, ".skin-actions.btn").includes("padding:09px"));
     assert.ok(rulesFor(css, ".skin-actions").includes("gap:6px"));
   }
-  // 詰めた形で「使用中」「変更」「削除」が1段に入る右の列の幅（字は本文の 14px で3字・2字・2字。ボタンは内側 5×2 と縁 1×2）。
-  // headless の Chromium で測ると、格子 244px（右の列 142px）から1段で、カードは 116px
-  assert.ok(14 * (3 + 2 + 2) + 3 * (5 * 2 + 1 * 2) + 4 * 2 <= 244 - 102);
-  // 詰めない形が入るのは右の列 170px から（ここが境目）。14px で数えた幅：3字・2字・2字＋内側 9×2・縁 1×2 を3つ＋間 6×2
-  assert.ok(14 * (3 + 2 + 2) + 3 * (9 * 2 + 1 * 2) + 6 * 2 <= 170);
+  // 1段に入るかの計算は、実物の値で行う（v3.14.0 の直し。3.13.1 は数字を書き写した式だけで、CSS の余白や間を変えても通っていた）。
+  // ボタンの字・内側・縁・間、詰める境目、カードの内側・縁・絵の枠・絵との間を、ソースの CSS（base.css・tokens.css）から読み、
+  // ボタンの字は画面の部品（SettingsAvatars.tsx の .skin-actions の中の文字）から読む
+  const base = flat(read("../src/theme/base.css"));
+  const tokens = read("../src/theme/tokens.css");
+  const num = (rules: string, re: RegExp, what: string) => {
+    const m = re.exec(rules);
+    assert.ok(m, `${what}: ${rules}`);
+    return Number(m![1]);
+  };
+  const fsSettings = num(tokens, /--fs-settings:\s*(\d+)px/, "--fs-settings");
+  // ボタンの字は設定画面の字（.settings の font-size。button は font: inherit）
+  assert.ok(rulesFor(base, ".settings").includes("font-size:var(--fs-settings)"), rulesFor(base, ".settings"));
+  assert.ok(rulesFor(base, "button").includes("font:inherit"));
+  const btnBorder = num(rulesFor(base, ".btn"), /border:(\d+)pxsolid/, ".btn border");
+  const wideGap = num(rulesFor(base, ".skin-actions"), /gap:(\d+)px/, ".skin-actions gap");
+  const widePad = num(rulesFor(base, ".skin-actions.btn"), /padding:0(?:px)?(\d+)px/, ".skin-actions .btn padding");
+  const q = /@container\(([^)]*)\)\{([^@]*?\}[^@]*?\})\}/.exec(base)!;
+  const edge = Math.ceil(num(q[1], /(?:max-width:|width<=?)(\d+(?:\.\d+)?)px/, "container query"));
+  const narrowGap = num(q[2], /\.avatar-card-body\.skin-actions\{gap:(\d+)px/, "narrow gap");
+  const narrowPad = num(q[2], /\.avatar-card-body\.skin-actions\.btn\{padding:0(?:px)?(\d+)px/, "narrow padding");
+  const card = rulesFor(base, ".skin-card");
+  const cardPad = num(card, /padding:(\d+)px/, ".skin-card padding");
+  const cardBorder = num(card, /border:(\d+)pxsolid/, ".skin-card border");
+  const previewW = num(rulesFor(base, ".avatar-card.avatar-card-preview"), /width:(\d+)px/, "preview width");
+  const previewGap = num(rulesFor(base, ".skin-card.avatar-card"), /gap:(\d+)px/, ".skin-card.avatar-card gap");
+  // ボタンの文字：1つ目は「使用中」か「使う」（どちらか）、続けて「変更」「削除」。いちばん長い並びで数える
+  const view = read("../src/views/SettingsAvatars.tsx");
+  const actions = view.slice(view.indexOf('<div className="skin-actions">'), view.indexOf("</div>", view.indexOf('<div className="skin-actions">')));
+  const labels = [...actions.matchAll(/>\s*([^<>{}\s]+)\s*<\/button>/g)].map((m) => m[1]);
+  assert.deepEqual(labels, ["使用中", "使う", "変更", "削除"]);
+  const chars = Math.max(labels[0].length, labels[1].length) + labels[2].length + labels[3].length;
+  const row = (pad: number, gap: number) => fsSettings * chars + 3 * (pad * 2 + btnBorder * 2) + 2 * gap;
+  // 格子 244px のときの右の列（headless の Chromium で測ると、ここから1段で、カードは 116px）
+  const column = 244 - (cardPad * 2 + cardBorder * 2 + previewW + previewGap);
+  // 詰めた形は、その右の列に1段で入る。詰めない形は入らない（詰める理由）
+  assert.ok(row(narrowPad, narrowGap) <= column, `${row(narrowPad, narrowGap)} > ${column}`);
+  assert.ok(row(widePad, wideGap) > column, `${row(widePad, wideGap)} <= ${column}`);
+  // 詰めない形が入るのは、詰める境目（コンテナークエリの幅）から。境目より狭い所で詰めない形が入ってしまうなら、境目が広すぎる
+  // 境目は広すぎない（詰めない形が入る幅から、字1つ分より先へ離さない）
+  assert.ok(row(widePad, wideGap) <= edge, `${row(widePad, wideGap)} > ${edge}`);
+  assert.ok(edge - row(widePad, wideGap) < fsSettings, `edge ${edge} is far wider than ${row(widePad, wideGap)}`);
 });
 
 test("v3.13.1：Dark の選んだ行の面はビルドで 48/255（#7c6cff30）になり、ビルドした CSS の値でも選んだ行の薄い文字が 4.5 以上", () => {

@@ -12,6 +12,9 @@
 //! - 作る途中は `avatars-staging\<id>\` に書き、全部書けたら `avatars\` へ移して読み込んで確かめる（スキンの取り込みと同じ）
 //!
 //! 「使う立ち絵」の値（設定の `skin.avatar`）と、その解き方（`resolve`）もここに置く。
+//!
+//! v3.14.0：設定のバックアップ（zip）に立ち絵の画像も入れる（子のモジュール `backup`。avatars_backup.rs）。読み込むと、zip の立ち絵で
+//! `avatars\` を丸ごと置き換える。置き換えと、作る・消すが行き違わないよう、`avatars\` の中を作る・消す・置き換える間は `files_lock` を持つ
 
 use std::fs;
 use std::io::Read;
@@ -43,6 +46,16 @@ const META_VERSION: u32 = 1;
 const MAX_META_BYTES: u64 = 64 * 1024;
 /// 選んだ画像の見本（data: URL）の縦横
 const PICK_PREVIEW_PX: u32 = 200;
+
+/// v3.14.0：`avatars\` の中を作る（`create`）・消す（`delete`）・丸ごと置き換える（設定の読み込み。`backup::replace_all`）間に持つ鍵。
+/// 鍵の中では設定の鍵（`AppState::settings_write`）を取らない（設定の読み込みは settings_write → この鍵 の順で取るので、逆に取らない）。
+/// 「変更」（`update_then`）は、途中で画面の当て直し（設定を書くことがある）を呼ぶので持たない（1つの立ち絵の中だけを書き、
+/// 置き換えと行き違っても、古いほうの `avatars\` に書くか、見つからずに断るだけ）
+static FILES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub(crate) fn files_lock() -> std::sync::MutexGuard<'static, ()> {
+    FILES.lock().unwrap_or_else(|p| p.into_inner())
+}
 
 /// 使う立ち絵の値
 pub const CHOICE_SKIN: &str = "skin";
@@ -549,6 +562,7 @@ fn avatars_root(dirs: &Dirs) -> AppResult<&Path> {
 /// 立ち絵を作る。名前・数の上限・画素の合計を確かめてから、一時の場所に書き、`avatars\<id>\` へ移して読み込んで確かめる。
 /// どこで断っても、一時の場所は消し、正式の場所には何も残さない
 pub fn create(dirs: &Dirs, name: &str, playing: &Picked, stopped: Option<&Picked>) -> AppResult<AvatarSummary> {
+    let _f = files_lock();
     guard(create_unguarded(dirs, name, playing, stopped))
 }
 
@@ -736,6 +750,7 @@ fn update_unguarded(
 
 /// 消す。読めない立ち絵も消せる。フォルダがリンク（ジャンクション）なら、リンクだけを外す（先は辿らない・消さない）
 pub fn delete(dirs: &Dirs, id: &str) -> AppResult<()> {
+    let _f = files_lock();
     if !valid_id(id) {
         return Err(not_found(id));
     }
@@ -755,6 +770,8 @@ pub fn delete(dirs: &Dirs, id: &str) -> AppResult<()> {
 
 /// 一時の場所を全部消す（起動のとき。作る途中で終わったものの残り）
 pub fn clean_staging(dirs: &Dirs) {
+    // v3.14.0：設定の読み込みの入れ替えの途中で落ちていたら、消す前に前の立ち絵を戻す
+    backup::recover_interrupted(dirs);
     if fs::symlink_metadata(&dirs.avatar_staging).map(|m| !package::is_reparse(&m)).unwrap_or(false) {
         let _ = fs::remove_dir_all(&dirs.avatar_staging);
     }
@@ -827,6 +844,10 @@ pub fn check_choice(dirs: &Dirs, choice: &str, app_version: &str) -> AppResult<S
     }
     Ok(c.as_setting())
 }
+
+/// v3.14.0：設定のバックアップ（zip）に入れる立ち絵（書き出し・確かめ・置き換え）
+#[path = "avatars_backup.rs"]
+pub mod backup;
 
 #[cfg(test)]
 #[path = "avatars_tests.rs"]

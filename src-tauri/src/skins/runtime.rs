@@ -174,8 +174,12 @@ fn refresh_character(app: &AppHandle, state: &AppState, notify: bool) {
     );
     if let Some(kind) = r.fallback {
         tracing::warn!("avatar choice could not be used, back to the skin's character: {kind:?}");
-        let _ = save_avatar(app, state, avatars::CHOICE_SKIN);
-        if notify {
+        // v3.14.0 の直し：書く鍵の中で、まだ読んだときの選択のままなら戻す（その間に設定の読み込みが zip の選択を書いていたら、上書きしない）。
+        // 書かなかったときは知らせない（書いた側が当て直す。設定の読み込みなら after_settings_import）
+        let wrote = crate::commands::settings::update_and_emit(app, state, |s| Ok(fallback_avatar(s, &choice)))
+            .map(|(w, _)| w.after.is_some())
+            .unwrap_or(false);
+        if notify && wrote {
             let mut rt = lock(state);
             if rt.notice.is_none() {
                 rt.notice = Some(SkinNotice { code: "avatar_fallback".into(), id: None, error: Some(kind), count: None });
@@ -183,6 +187,16 @@ fn refresh_character(app: &AppHandle, state: &AppState, notify: bool) {
         }
     }
     lock(state).character = r.character;
+}
+
+/// v3.14.0：使う立ち絵が使えないと分かったときに書く設定。今の値が、使えないと分かった値（`failed`）のままのときだけ「スキンの立ち絵」に戻す。
+/// 読んでから書くまでの間に別の値が書かれていたら（設定の zip の読み込みで zip の選択になったなど）、None（書かない）
+pub(crate) fn fallback_avatar(cur: &AppSettings, failed: &str) -> Option<AppSettings> {
+    (cur.skin.avatar == failed && failed != avatars::CHOICE_SKIN).then(|| {
+        let mut s = cur.clone();
+        s.skin.set_avatar(avatars::CHOICE_SKIN);
+        s
+    })
 }
 
 /// ウィンドウ・トレイのアイコンにする画像のファイル（パスと、形式を決める名前）

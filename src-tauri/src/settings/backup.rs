@@ -16,6 +16,24 @@
 //! v3.11.0：手で入れたアイコンは、立ち絵と同じ扱い。どの枠に入れたか（`skin.icons`）は入り、画像は入らない。読み込むと zip の値に
 //! 置き換える（項目の無い zip（3.10.0 まで）では、この PC の手のアイコンを変えない）。この PC に画像の無い枠は、呼び出し側
 //! （skins::runtime::after_settings_import）が外して知らせる（ここではファイルを見ない）
+//!
+//! v3.14.0：
+//! - 登録した立ち絵の画像も入れる（`avatars/index.json` と `avatars/<id>/…`。形と確かめは `skins::avatars::backup`）。目録は 0 体でも置き、
+//!   これがある zip を読み込むと、この PC の立ち絵を全部消して zip の立ち絵だけにする（作者の決定：置き換え）。目録の無い zip
+//!   （3.13.1 まで）では立ち絵に触らない。zip の立ち絵が1体でも確かめに落ちたら・30 体を超えたら、何も書く前に zip 全体を断る
+//! - 手で直したタグの印（DB の `tag_manual_edits`）を、曲のパスと印のビットの組で `tag_edits.json` に入れる。読み込むと、この PC の
+//!   ライブラリにある曲に印を足す（前の印に OR。消さない）。無かった曲は数えて知らせる。知らないビット・0・形の違う値は zip 全体を断る。
+//!   ファイルの無い zip（3.13.1 まで）では何もしない
+//! - 書き出す前に、この版の読み込みの上限（`zip::MAX_ZIP_BYTES`・`zip::MAX_ENTRIES`）に収まるかを確かめ、超えれば書かずに
+//!   `SettingsTooLarge` で断る（立ち絵 30 体 × 2 枚 × 15MB＝900MB と背景 50MB は、どちらも 96MB を超えうるため）
+//! - FORMAT_VERSION は上げない（3.8.0 の outputs.json と同じ。3.13.1 までの版は `wanted` で知らない名前を読まないので、
+//!   立ち絵と印のほかは今までどおり読める）
+//!
+//! 読み込みで書く順番（v3.14.0）：全部を確かめる → 立ち絵を一時の場所に書いて確かめてから `avatars\` を入れ替える（前のものは退けて残す）
+//! → 背景・DB・設定を書く → 書けたら退けた前の立ち絵を手放す（呼び出し側が画面の立ち絵を当て直してから消す）。
+//! DB・設定の書き込みが失敗したら、立ち絵の入れ替えを戻す（前の立ち絵に戻る）。立ち絵の入れ替えを先にするのは、入れ替えが
+//! （フォルダが使われている・書けない などで）失敗しうる段のうち、戻せる形でいちばん先に済ませられるため。逆の順だと、
+//! 入れ替えに失敗したとき設定と DB だけが読み込まれた形が残る（DB の書き込みは1つのトランザクションではないので戻せない）
 
 use std::fs;
 use std::path::Path;
@@ -26,6 +44,9 @@ use super::store::{self, AppSettings};
 use super::zip;
 use crate::db::{self, Db};
 use crate::error::{AppError, AppResult, ErrorKind};
+use crate::skins::avatars::backup as avatar_zip;
+use crate::skins::avatars::backup::ReplacedAvatars;
+use crate::skins::Dirs;
 use crate::library::{artwork, import};
 use crate::platform::windows::localpath;
 use crate::playback::outputs::{OutputsDoc, OUTPUTS_KEY};
@@ -54,6 +75,17 @@ struct FolderOut {
     recursive: bool,
 }
 
+/// v3.14.0：手で直したタグの印（`tag_edits.json` の1行）。`fields` は `db::tracks::LegacyFields` の並びのビット（曲名 1 … コメント 64）
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TagEditOut {
+    path: String,
+    fields: i64,
+}
+
+/// v3.14.0：手で直した印の JSON の名前
+const TAG_EDITS: &str = "tag_edits.json";
+
 #[derive(Debug, Clone, Serialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct BackupReport {
@@ -71,6 +103,16 @@ pub struct BackupReport {
     pub background_rejected: bool,
     /// v3.8.0：出力先の設定（outputs.json）を書き出した・読み込んだ（読み込んだときは全部オフ）
     pub outputs: bool,
+    /// v3.14.0：立ち絵の数（書き出し：zip に入れた数。読み込み：zip から入れた数。置き換えなかったときは 0）
+    pub avatars: usize,
+    /// v3.14.0：読み込み：zip に立ち絵の欄（目録）があり、この PC の立ち絵を zip のものに置き換えた
+    pub avatars_replaced: bool,
+    /// v3.14.0：書き出し：読めないので入れなかった立ち絵の数
+    pub avatars_skipped: usize,
+    /// v3.14.0：手で直したタグの印（書き出し：入れた曲の数。読み込み：この PC のライブラリにあって印を足した曲の数）
+    pub tag_edits: usize,
+    /// v3.14.0：読み込み：印のうち、この PC のライブラリに無かった曲の数
+    pub tag_edits_missing: usize,
 }
 
 /// 読み込みの結果（v3.8.0：出力先の設定を足した。`import` は 3.7.0 までと同じ3つを返す）
@@ -80,18 +122,36 @@ pub struct Imported {
     pub folders: Vec<(String, bool)>,
     /// zip に outputs.json があれば、確かめて全部オフにしたもの。司令塔が一時停止して入れる
     pub outputs: Option<OutputsDoc>,
+    /// v3.14.0：立ち絵を置き換えたときの、退けた前の立ち絵。手放すと消える（呼び出し側は画面の立ち絵を当て直してから手放す）
+    pub replaced_avatars: Option<ReplacedAvatars>,
 }
 
-/// 書き出し。`bg_dir` はデータフォルダの背景の置き場（v3.1.1：そこにある背景だけを zip に入れる）
-pub fn export(db: &Db, settings: &AppSettings, bg_dir: &Path, dest: &Path) -> AppResult<BackupReport> {
-    let (entries, report) = export_entries(db, settings, bg_dir)?;
+/// 書き出し。`bg_dir` はデータフォルダの背景の置き場（v3.1.1：そこにある背景だけを zip に入れる）。
+/// `dirs` は着せ替えの置き場所（v3.14.0：登録した立ち絵を入れる）。
+/// v3.14.0：この版の読み込みの上限に収まらない zip は書かない（ファイルを作る前に `SettingsTooLarge` で断る）
+pub fn export(db: &Db, settings: &AppSettings, bg_dir: &Path, dirs: &Dirs, dest: &Path) -> AppResult<BackupReport> {
+    let (entries, report) = export_entries(db, settings, bg_dir, dirs)?;
+    check_fits(&entries, zip::MAX_ZIP_BYTES, zip::MAX_ENTRIES)?;
     let mut f = fs::File::create(dest).map_err(|e| AppError::from_io(&e, dest))?;
     zip::write(&mut f, &entries).map_err(|e| AppError::from_io(&e, dest))?;
     Ok(report)
 }
 
+/// v3.14.0：書く zip が、この版の読み込み（`zip::read`）の上限に収まるか。大きさは `zip::read` が数えるのと同じ、ファイル全体のバイト数
+/// （項目の中身の合計より大きい）。項目の数は中央ディレクトリの数（u16 にも収まる）
+fn check_fits(entries: &[zip::Entry], max_bytes: u64, max_entries: usize) -> AppResult<()> {
+    let size = zip::written_size(entries);
+    if size > max_bytes {
+        return Err(AppError::new(ErrorKind::SettingsTooLarge, format!("the settings zip would be {size} bytes (max {max_bytes})")));
+    }
+    if entries.len() > max_entries.min(u16::MAX as usize) {
+        return Err(AppError::new(ErrorKind::SettingsTooLarge, format!("{} entries (max {max_entries})", entries.len())));
+    }
+    Ok(())
+}
+
 /// zip に入れる中身を作る（テストは zip のファイルを作らずにここを呼べる）
-pub(crate) fn export_entries(db: &Db, settings: &AppSettings, bg_dir: &Path) -> AppResult<(Vec<zip::Entry>, BackupReport)> {
+pub(crate) fn export_entries(db: &Db, settings: &AppSettings, bg_dir: &Path, dirs: &Dirs) -> AppResult<(Vec<zip::Entry>, BackupReport)> {
     let mut entries = vec![];
     let mut report = BackupReport::default();
     entries.push(zip::Entry {
@@ -158,6 +218,16 @@ pub(crate) fn export_entries(db: &Db, settings: &AppSettings, bg_dir: &Path) -> 
         entries.push(zip::Entry { name: "outputs.json".into(), data: serde_json::to_vec_pretty(&v)? });
         report.outputs = true;
     }
+    // v3.14.0：手で直したタグの印（曲のパスと印のビット。0 件でも置く）
+    let marks: Vec<TagEditOut> = db::tracks::manual_edits_by_path(db)?.into_iter().map(|(path, fields)| TagEditOut { path, fields }).collect();
+    report.tag_edits = marks.len();
+    entries.push(zip::Entry { name: TAG_EDITS.into(), data: serde_json::to_vec_pretty(&marks)? });
+    // v3.14.0：登録した立ち絵（目録は 0 体でも置く）。ほかの項目を入れたあとの残りの大きさを、画像を読む前に当てる
+    let budget = zip::MAX_ZIP_BYTES.saturating_sub(zip::written_size(&entries));
+    let av = avatar_zip::export_entries(dirs, budget)?;
+    report.avatars = av.count;
+    report.avatars_skipped = av.skipped;
+    entries.extend(av.entries);
     Ok((entries, report))
 }
 
@@ -165,9 +235,11 @@ pub(crate) fn export_entries(db: &Db, settings: &AppSettings, bg_dir: &Path) -> 
 fn wanted(name: &str) -> bool {
     matches!(
         name,
-        "manifest.json" | "settings.json" | "playlists.json" | "favorites.json" | "library.json" | "outputs.json"
+        "manifest.json" | "settings.json" | "playlists.json" | "favorites.json" | "library.json" | "outputs.json" | TAG_EDITS
     )
         || name.starts_with("background/")
+        // v3.14.0：立ち絵の目録と画像（確かめは skins::avatars::backup::plan_import。目録の指さない名前があれば断る）
+        || name.starts_with(avatar_zip::PREFIX)
 }
 
 fn broken(name: &str, e: impl std::fmt::Display) -> AppError {
@@ -207,13 +279,16 @@ fn icons_in_zip(entries: &[zip::Entry]) -> bool {
     skin_field_in_zip(entries, "icons")
 }
 
+/// 読み込んだ設定・報告・ライブラリのフォルダ（`import` の戻り値）
+pub type ImportedParts = (AppSettings, BackupReport, Vec<(String, bool)>);
+
 /// 読み込み。設定は戻り値で返し、呼び出し側が保存・反映する。
 /// ライブラリのフォルダは記録だけ足す（取り込み直しは呼び出し側が行う）。
 ///
 /// v3.1.1：中身を全部確かめてから、背景・DB に書く。`settings.json` が無い・壊れている、
 /// ほかの JSON が壊れているときは、何も変えずにエラーを返す（ペネトレーションテスト v3.0.2 の13）
-pub fn import(db: &Db, src: &Path, bg_dir: &Path) -> AppResult<(AppSettings, BackupReport, Vec<(String, bool)>)> {
-    let r = import_full(db, src, bg_dir)?;
+pub fn import(db: &Db, src: &Path, bg_dir: &Path, dirs: &Dirs) -> AppResult<ImportedParts> {
+    let r = import_full(db, src, bg_dir, dirs)?;
     Ok((r.settings, r.report, r.folders))
 }
 
@@ -223,19 +298,32 @@ pub fn import(db: &Db, src: &Path, bg_dir: &Path) -> AppResult<(AppSettings, Bac
 /// zip の中の名前（`zip::read` が `shown_name` を通して入れる）・JSON の読み違いの文（zip の中の値が入ることがある）・選んだ zip の
 /// ファイルのパスを含めて、見えない文字・制御文字は `[U+XXXX]` にし、512 文字で切る（docs\着せ替え_仕様.md 3章）。
 /// 3.13.0 までは、zip の中の名前や値がそのまま画面の知らせに出ていた
-pub fn import_full(db: &Db, src: &Path, bg_dir: &Path) -> AppResult<Imported> {
-    crate::skins::manifest::guard(import_full_inner(db, src, bg_dir))
+pub fn import_full(db: &Db, src: &Path, bg_dir: &Path, dirs: &Dirs) -> AppResult<Imported> {
+    crate::skins::manifest::guard(import_full_inner(db, src, bg_dir, dirs))
 }
 
-fn import_full_inner(db: &Db, src: &Path, bg_dir: &Path) -> AppResult<Imported> {
+fn import_full_inner(db: &Db, src: &Path, bg_dir: &Path, dirs: &Dirs) -> AppResult<Imported> {
     let mut f = fs::File::open(src).map_err(|e| AppError::from_io(&e, src))?;
     let entries = zip::read(&mut f, &wanted)
         .map_err(|e| AppError::new(ErrorKind::UnsupportedFormat, format!("{}: {e}", src.display())))?;
-    import_entries(db, &entries, bg_dir)
+    import_entries(db, &entries, bg_dir, dirs)
+}
+
+/// v3.14.0：tag_edits.json を読んで確かめる（無ければ None）。印のビットが 1〜127（7項目）の外なら、zip 全体を断る
+fn tag_edits_entry(entries: &[zip::Entry]) -> AppResult<Option<Vec<(String, i64)>>> {
+    let Some(rows) = json_entry::<Vec<TagEditOut>>(entries, TAG_EDITS)? else { return Ok(None) };
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        if r.fields <= 0 || r.fields & !db::tracks::MANUAL_EDIT_FIELDS_ALL != 0 {
+            return Err(broken(TAG_EDITS, format!("unknown fields {}", r.fields)));
+        }
+        out.push((r.path, r.fields));
+    }
+    Ok(Some(out))
 }
 
 /// zip の中身から読み込む（テストは zip のファイルを作らずにここを呼べる）
-pub(crate) fn import_entries(db: &Db, entries: &[zip::Entry], bg_dir: &Path) -> AppResult<Imported> {
+pub(crate) fn import_entries(db: &Db, entries: &[zip::Entry], bg_dir: &Path, dirs: &Dirs) -> AppResult<Imported> {
     let manifest: Manifest = json_entry(entries, "manifest.json")?
         .ok_or_else(|| AppError::new(ErrorKind::UnsupportedFormat, "manifest.json missing"))?;
     if manifest.format_version > FORMAT_VERSION {
@@ -244,7 +332,7 @@ pub(crate) fn import_entries(db: &Db, entries: &[zip::Entry], bg_dir: &Path) -> 
             format!("format version {}", manifest.format_version),
         ));
     }
-    let mut settings: AppSettings = json_entry(entries, "settings.json")?
+    let settings: AppSettings = json_entry(entries, "settings.json")?
         .ok_or_else(|| AppError::new(ErrorKind::UnsupportedFormat, "settings.json missing"))?;
     // v3.9.0：使う立ち絵の選択は zip の値を使う（整える前の値。値があって壊れていれば `skin`。store::de_avatar）。
     // 値が無い（3.8.1 までの zip。`skin` の項目ごと無い zip も）は None。有る無しは JSON の項目で見る（読んだ形では既定の値と見分けられないため）
@@ -263,7 +351,50 @@ pub(crate) fn import_entries(db: &Db, entries: &[zip::Entry], bg_dir: &Path) -> 
         None => None,
         Some(e) => Some(OutputsDoc::from_zip(&e.data).map_err(|err| broken("outputs.json", err))?),
     };
+    // v3.14.0：手で直した印と立ち絵も、何かを書く前に全部確かめる（立ち絵は画像を最後まで復号する。1体でも落ちれば zip 全体を断る）
+    let tag_edits = tag_edits_entry(entries)?;
+    let planned = avatar_zip::plan_import(entries)?;
+    if planned.is_some() {
+        avatar_zip::check_target(dirs)?;
+    }
+    // v3.14.0：立ち絵を入れ替える（ここが最初に書く段。失敗すれば何も変わっていない）。このあとの段が失敗したら入れ替えを戻す
+    let replaced = match &planned {
+        Some(p) => Some(avatar_zip::replace_all(dirs, p)?),
+        None => None,
+    };
+    let rest = write_rest(db, entries, bg_dir, Parsed { settings, zip_avatar, zip_colors, zip_icons, folders, favs, pls, tag_edits });
+    match rest {
+        Ok((settings, mut report, folder_list)) => {
+            report.outputs = outputs.is_some();
+            report.avatars_replaced = planned.is_some();
+            report.avatars = planned.as_ref().map(|p| p.len()).unwrap_or(0);
+            Ok(Imported { settings, report, folders: folder_list, outputs, replaced_avatars: replaced })
+        }
+        Err(e) => {
+            if let Some(r) = replaced {
+                r.rollback();
+            }
+            Err(e)
+        }
+    }
+}
 
+/// 確かめ終えた zip の中身（`write_rest` に渡す）
+struct Parsed {
+    settings: AppSettings,
+    zip_avatar: Option<String>,
+    zip_colors: Option<crate::skins::colors::Colors>,
+    zip_icons: Option<crate::skins::icons::Icons>,
+    folders: Vec<FolderOut>,
+    favs: Vec<String>,
+    pls: Vec<PlaylistOut>,
+    tag_edits: Option<Vec<(String, i64)>>,
+}
+
+/// 確かめたあとの書き込み（背景・ライブラリのフォルダ・お気に入り・プレイリスト・手で直した印・設定）。v3.14.0 で import_entries から分けた
+/// （立ち絵の入れ替えのあとに走り、失敗したら呼び出し側が入れ替えを戻す）
+fn write_rest(db: &Db, entries: &[zip::Entry], bg_dir: &Path, parsed: Parsed) -> AppResult<ImportedParts> {
+    let Parsed { mut settings, zip_avatar, zip_colors, zip_icons, folders, favs, pls, tag_edits } = parsed;
     let mut report = BackupReport::default();
     // 背景画像：zip から取り出し、画像として最後まで読めるものだけを、自前の名前でデータフォルダへ（v3.1.1 の6）
     if let Some(name) = settings.background.path.take() {
@@ -328,9 +459,15 @@ pub(crate) fn import_entries(db: &Db, entries: &[zip::Entry], bg_dir: &Path) -> 
         db::playlists::add_tracks(db, id, &ids)?;
         report.playlists += 1;
     }
+    // v3.14.0：手で直したタグの印。この PC のライブラリにある曲にだけ足す（前の印に OR。消さない）
+    if let Some(marks) = &tag_edits {
+        let (applied, missing) = db::tracks::add_manual_edits_by_paths(db, marks)?;
+        report.tag_edits = applied;
+        report.tag_edits_missing = missing;
+    }
     // v3.2.0：着せ替えの設定は読み込まない（スキンそのものは zip に入らず、別の PC には無いことがあるため）。
     // v3.10.0：ただし手で選んだ色は zip の値にする（下。値そのものが入っていて、ファイルに頼らないため）。
-    // v3.9.0：ただし使う立ち絵の選択は zip の値にする（立ち絵の画像は zip に入らない）。
+    // v3.9.0：ただし使う立ち絵の選択は zip の値にする（3.13.1 までは立ち絵の画像は zip に入らなかった。v3.14.0 から入り、置き換える）。
     // - 値が無い（3.8.1 までの zip）：この PC の今の選択を変えない（3.8.1 で「立ち絵を出す」を切っていた人に出てしまわないように）
     // - 値があって壊れている（形の違う文字・文字でない値）：「スキンの立ち絵」（store::de_avatar と normalize_choice）
     // - この PC に無い立ち絵・スキンを指していたら、呼び出し側（skins::runtime::after_settings_import）が「スキンの立ち絵」に戻す（ここではファイルを見ない）
@@ -350,14 +487,27 @@ pub(crate) fn import_entries(db: &Db, entries: &[zip::Entry], bg_dir: &Path) -> 
     settings.skin = skin;
     store::save(db, &settings)?;
     let folder_list = folders.into_iter().map(|f| (f.path, f.recursive)).collect();
-    report.outputs = outputs.is_some();
-    Ok(Imported { settings, report, folders: folder_list, outputs })
+    Ok((settings, report, folder_list))
 }
+
+#[cfg(test)]
+#[path = "backup_tests_v3_14.rs"]
+mod tests_v3_14;
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::db::tracks::{upsert, TrackInfo};
+
+    /// v3.14.0：着せ替えの置き場所（テストごとに別の空のデータフォルダ）。書き出しは立ち絵の目録（0 体）を入れ、読み込みはここを置き換える
+    fn nd() -> Dirs {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let d = crate::test_tmp().join(format!("plp-backup-nd-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        Dirs::new(&d)
+    }
 
     #[test]
     fn export_then_import_into_fresh_db() {
@@ -391,14 +541,14 @@ mod tests {
         s.ui.columns.insert("artist".into(), false);
         s.background.path = Some(bg.to_string_lossy().into_owned());
         let zip_path = tmp.join("backup.zip");
-        let r = export(&a, &s, &bg_dir, &zip_path).unwrap();
+        let r = export(&a, &s, &bg_dir, &nd(), &zip_path).unwrap();
         assert_eq!(r.playlists, 1);
         assert!(r.background);
 
         // 別の PC：1.mp3 だけがある
         let b = Db::open_memory("backup_b").unwrap();
         upsert(&b.writer(), &TrackInfo { path: "C:/m/1.mp3".into(), ..Default::default() }).unwrap();
-        let (s2, r2, _) = import(&b, &zip_path, &tmp.join("bgs")).unwrap();
+        let (s2, r2, _) = import(&b, &zip_path, &tmp.join("bgs"), &nd()).unwrap();
         assert_eq!(s2.theme, "light");
         // v3.0.2：流れる歌詞の列のオン・オフも書き出し・読み込みに入る
         assert!(!s2.ui.lyrics_row);
@@ -468,7 +618,7 @@ mod tests {
         let secret = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
         s.background.path = Some(secret.to_string_lossy().into_owned());
         let z = tmp.join("out.zip");
-        let r = export(&db, &s, &tmp.join("backgrounds"), &z).unwrap();
+        let r = export(&db, &s, &tmp.join("backgrounds"), &nd(), &z).unwrap();
         assert!(!r.background);
         let entries = zip::read(&mut fs::File::open(&z).unwrap(), &|_| true).unwrap();
         assert!(entries.iter().all(|e| !e.name.starts_with("background/")));
@@ -488,7 +638,7 @@ mod tests {
         let long = format!("background/\u{202E}gnp.exe\u{0007}{}", "x".repeat(20_000));
         let z = make_zip(&tmp, "names.zip", &[manifest(), zip::Entry { name: long.clone(), data: vec![1] }, zip::Entry { name: long.clone(), data: vec![2] }]);
         let db = Db::open_memory("backup_shown_names").unwrap();
-        let e = import(&db, &z, &tmp.join("bgs")).err().unwrap();
+        let e = import(&db, &z, &tmp.join("bgs"), &nd()).err().unwrap();
         assert_eq!(e.kind, ErrorKind::UnsupportedFormat);
         assert!(!raw(&e), "raw characters leaked");
         assert!(e.detail.contains("duplicate entry") && e.detail.contains("[U+202E]") && e.detail.contains("[U+0007]"), "{}", e.detail.chars().take(200).collect::<String>());
@@ -501,14 +651,14 @@ mod tests {
             "value.zip",
             &[zip::Entry { name: "manifest.json".into(), data: "{\"app\":\"PL Player\",\"formatVersion\":\"\u{202E}\u{2028}abc\",\"exportedAt\":0}".as_bytes().to_vec() }],
         );
-        let e = import(&db, &z, &tmp.join("bgs")).err().unwrap();
+        let e = import(&db, &z, &tmp.join("bgs"), &nd()).err().unwrap();
         assert_eq!(e.kind, ErrorKind::UnsupportedFormat);
         assert!(e.detail.starts_with("manifest.json is broken: "), "{}", e.detail);
         // JSON の部品は文字の値を `\u{202e}` の形で書くので、網を通しても同じ文字のまま（生の文字は出ない）
         assert!(!raw(&e) && e.detail.contains("\\u{202e}\\u{2028}abc"), "{}", e.detail);
         // 読めた zip は今までどおり（網を通しても変わらない）
         let z = make_zip(&tmp, "ok.zip", &[manifest(), zip::Entry { name: "settings.json".into(), data: b"{}".to_vec() }]);
-        assert!(import(&db, &z, &tmp.join("bgs")).is_ok());
+        assert!(import(&db, &z, &tmp.join("bgs"), &nd()).is_ok());
         let _ = fs::remove_dir_all(&tmp);
     }
 
@@ -528,7 +678,7 @@ mod tests {
         for (name, entries) in cases {
             let db = Db::open_memory(&format!("backup_broken_{name}")).unwrap();
             let z = make_zip(&tmp, name, &entries);
-            let e = import(&db, &z, &tmp.join("bgs")).err().unwrap_or_else(|| panic!("{name}: imported"));
+            let e = import(&db, &z, &tmp.join("bgs"), &nd()).err().unwrap_or_else(|| panic!("{name}: imported"));
             assert_eq!(e.kind, ErrorKind::UnsupportedFormat, "{name}");
             assert!(import::library_folders(&db).is_empty(), "{name}: folders added");
             assert!(db::playlists::list(&db).unwrap().is_empty(), "{name}: playlists added");
@@ -552,7 +702,7 @@ mod tests {
         for (i, data) in [b"MZ\x90\x00 this is not an image".to_vec(), half].into_iter().enumerate() {
             let db = Db::open_memory(&format!("backup_bg_bad_{i}")).unwrap();
             let z = make_zip(&tmp, &format!("bad{i}.zip"), &[manifest(), settings("background/evil.exe"), zip::Entry { name: "background/evil.exe".into(), data }]);
-            let (s, r, _) = import(&db, &z, &bgs).unwrap();
+            let (s, r, _) = import(&db, &z, &bgs, &nd()).unwrap();
             assert!(!r.background && r.background_rejected, "{i}");
             assert!(s.background.path.is_none());
             assert!(!bgs.exists() || fs::read_dir(&bgs).unwrap().next().is_none(), "{i}: something was written");
@@ -560,7 +710,7 @@ mod tests {
         // 本物の画像なら、名前が evil.exe でも bg-<鍵>.png で書く
         let db = Db::open_memory("backup_bg_good").unwrap();
         let z = make_zip(&tmp, "good.zip", &[manifest(), settings("background/evil.exe"), zip::Entry { name: "background/evil.exe".into(), data: png_bytes() }]);
-        let (s, r, _) = import(&db, &z, &bgs).unwrap();
+        let (s, r, _) = import(&db, &z, &bgs, &nd()).unwrap();
         assert!(r.background && !r.background_rejected);
         let name = Path::new(s.background.path.as_ref().unwrap()).file_name().unwrap().to_string_lossy().into_owned();
         assert!(name.starts_with("bg-") && name.ends_with(".png"), "{name}");
@@ -576,7 +726,7 @@ mod tests {
         let db = Db::open_memory("backup_unc").unwrap();
         let lib = r#"[{"path":"\\\\127.0.0.1\\share","recursive":true},{"path":"//pl-player-test.invalid/share","recursive":true},{"path":"\\\\?\\UNC\\pl-player-test.invalid\\s","recursive":true},{"path":"C:\\Music-plp-test","recursive":true}]"#;
         let z = make_zip(&tmp, "unc.zip", &[manifest(), zip::Entry { name: "settings.json".into(), data: b"{}".to_vec() }, zip::Entry { name: "library.json".into(), data: lib.as_bytes().to_vec() }]);
-        let (_, r, folders) = import(&db, &z, &tmp.join("bgs")).unwrap();
+        let (_, r, folders) = import(&db, &z, &tmp.join("bgs"), &nd()).unwrap();
         assert_eq!(r.folders_rejected, 3);
         assert_eq!(r.folders, 1);
         assert_eq!(folders, vec![(r"C:\Music-plp-test".to_string(), true)]);
@@ -607,7 +757,7 @@ mod tests {
         z.extend_from_slice(&0u16.to_le_bytes());
         let p = tmp.join("bomb.zip");
         fs::write(&p, &z).unwrap();
-        assert_eq!(import(&db, &p, &tmp.join("bgs")).unwrap_err().kind, ErrorKind::UnsupportedFormat);
+        assert_eq!(import(&db, &p, &tmp.join("bgs"), &nd()).unwrap_err().kind, ErrorKind::UnsupportedFormat);
         let _ = fs::remove_dir_all(&tmp);
     }
 
@@ -631,7 +781,7 @@ mod tests {
         for (name, json, mode, auto, px) in cases {
             let db = Db::open_memory(&format!("backup_density_{name}")).unwrap();
             let z = make_zip(&tmp, &format!("{name}.zip"), &[manifest(), zip::Entry { name: "settings.json".into(), data: json.as_bytes().to_vec() }]);
-            let (s, _, _) = import(&db, &z, &tmp.join("bgs")).unwrap_or_else(|e| panic!("{name}: {}", e.detail));
+            let (s, _, _) = import(&db, &z, &tmp.join("bgs"), &nd()).unwrap_or_else(|e| panic!("{name}: {}", e.detail));
             assert_eq!(s.theme, "light", "{name}");
             assert_eq!(s.ui.compact_list, mode, "{name}");
             assert_eq!(s.ui.compact_auto, auto, "{name}");
@@ -648,7 +798,7 @@ mod tests {
         s.ui.compact_auto = true;
         s.ui.sidebar_icon_px = 30;
         let z = tmp.join("export.zip");
-        export(&a, &s, &tmp.join("no-bg"), &z).unwrap();
+        export(&a, &s, &tmp.join("no-bg"), &nd(), &z).unwrap();
         let entries = zip::read(&mut fs::File::open(&z).unwrap(), &|_| true).unwrap();
         let text = String::from_utf8(entries.into_iter().find(|e| e.name == "settings.json").unwrap().data).unwrap();
         assert!(text.contains("\"compactList\": \"off\"") && text.contains("\"sidebarIconPx\": 30"), "{text}");
@@ -670,7 +820,7 @@ mod tests {
         for (name, json, artist, album) in cases {
             let db = Db::open_memory(&format!("backup_columns_{name}")).unwrap();
             let z = make_zip(&tmp, &format!("{name}.zip"), &[manifest(), zip::Entry { name: "settings.json".into(), data: json.as_bytes().to_vec() }]);
-            let (s, _, _) = import(&db, &z, &tmp.join("bgs")).unwrap_or_else(|e| panic!("{name}: {}", e.detail));
+            let (s, _, _) = import(&db, &z, &tmp.join("bgs"), &nd()).unwrap_or_else(|e| panic!("{name}: {}", e.detail));
             assert_eq!(s.theme, "light", "{name}");
             assert_eq!(s.ui.columns.get("artist"), Some(&artist), "{name}");
             assert_eq!(s.ui.columns.get("album"), Some(&album), "{name}");
@@ -681,7 +831,7 @@ mod tests {
         let mut s = AppSettings::default();
         s.ui.columns.insert("artist".into(), false);
         let z = tmp.join("export.zip");
-        export(&a, &s, &tmp.join("no-bg"), &z).unwrap();
+        export(&a, &s, &tmp.join("no-bg"), &nd(), &z).unwrap();
         let entries = zip::read(&mut fs::File::open(&z).unwrap(), &|_| true).unwrap();
         let text = String::from_utf8(entries.into_iter().find(|e| e.name == "settings.json").unwrap().data).unwrap();
         assert!(text.contains("\"artist\": false"), "{text}");
@@ -700,14 +850,14 @@ mod tests {
         s.skin.character_scale = 1.25;
         s.skin.safe_mode_next_start = true;
         let zip_path = tmp.join("backup.zip");
-        export(&a, &s, &tmp.join("no-bg"), &zip_path).unwrap();
+        export(&a, &s, &tmp.join("no-bg"), &nd(), &zip_path).unwrap();
 
         let b = Db::open_memory("backup_skin_b").unwrap();
         let mut mine = AppSettings::default();
         mine.skin.active_skin_id = "quiet-paper".into();
         mine.skin.character_scale = 0.9;
         store::save(&b, &mine).unwrap();
-        let (s2, _, _) = import(&b, &zip_path, &tmp.join("bgs")).unwrap();
+        let (s2, _, _) = import(&b, &zip_path, &tmp.join("bgs"), &nd()).unwrap();
         // ほかの設定は読み込む
         assert_eq!(s2.theme, "light");
         // 着せ替えは、読み込む前のこの PC の値のまま（返す値も、保存した値も）
@@ -739,13 +889,13 @@ mod tests {
             s.skin.active_skin_id = "from-other-pc".into();
             s.skin.character_scale = 1.25;
             s.skin.set_avatar(v);
-            let (entries, _) = export_entries(&a, &s, &tmp.join("no-bg")).unwrap();
+            let (entries, _) = export_entries(&a, &s, &tmp.join("no-bg"), &nd()).unwrap();
             let settings_json: serde_json::Value = serde_json::from_slice(&entries.iter().find(|e| e.name == "settings.json").unwrap().data).unwrap();
             assert_eq!(settings_json["skin"]["avatar"], v);
-            // 画像は入らない（設定の zip に入るのは決まった名前だけ）
-            assert!(entries.iter().all(|e| !e.name.starts_with("avatars")));
+            // v3.14.0：立ち絵の欄は入る（この PC に立ち絵が無いので、目録だけ）
+            assert_eq!(entries.iter().filter(|e| e.name.starts_with("avatars")).map(|e| e.name.as_str()).collect::<Vec<_>>(), vec![avatar_zip::INDEX_ENTRY]);
             let (b, mine) = mine_db(&format!("backup_avatar_b_{v}"));
-            let r = import_entries(&b, &entries, &tmp.join("bgs")).unwrap();
+            let r = import_entries(&b, &entries, &tmp.join("bgs"), &nd()).unwrap();
             assert_eq!(r.settings.skin.avatar, v);
             assert_eq!(r.settings.skin.character_visible, v != "none");
             assert_eq!(r.settings.skin.active_skin_id, mine.skin.active_skin_id);
@@ -763,7 +913,7 @@ mod tests {
                 m.skin.set_avatar(mine_choice);
                 store::save(&b, &m).unwrap();
                 let entries = vec![manifest(), zip::Entry { name: "settings.json".into(), data: json.to_vec() }];
-                let r = import_entries(&b, &entries, &tmp.join("bgs")).unwrap();
+                let r = import_entries(&b, &entries, &tmp.join("bgs"), &nd()).unwrap();
                 assert_eq!(r.settings.theme, "light");
                 assert_eq!(r.settings.skin.avatar, mine_choice, "{i}");
                 assert_eq!(r.settings.skin.character_visible, mine_choice != "none");
@@ -779,7 +929,7 @@ mod tests {
         for (i, json) in [&bad[..], &empty[..], &not_text[..], &null[..]].into_iter().enumerate() {
             let (b, mine) = mine_db(&format!("backup_avatar_bad_{i}"));
             let entries = vec![manifest(), zip::Entry { name: "settings.json".into(), data: json.to_vec() }];
-            let r = import_entries(&b, &entries, &tmp.join("bgs")).unwrap();
+            let r = import_entries(&b, &entries, &tmp.join("bgs"), &nd()).unwrap();
             assert_eq!(r.settings.theme, "light");
             assert_eq!(r.settings.skin.avatar, "skin", "{i}");
             assert!(r.settings.skin.character_visible);
@@ -810,20 +960,20 @@ mod tests {
         s.theme = "light".into();
         s.skin.colors.insert("--c-accent".into(), "#123456".into());
         s.skin.colors.insert("--c-panel-rgb".into(), "9, 8, 7".into());
-        let (entries, _) = export_entries(&a, &s, &tmp.join("no-bg")).unwrap();
+        let (entries, _) = export_entries(&a, &s, &tmp.join("no-bg"), &nd()).unwrap();
         let j: serde_json::Value = serde_json::from_slice(&entries.iter().find(|e| e.name == "settings.json").unwrap().data).unwrap();
         assert_eq!(j["skin"]["colors"], serde_json::json!({"--c-accent": "#123456", "--c-panel-rgb": "9, 8, 7"}));
         // 読み込み：置き換わる（この PC の手の色は残らない）。スキン・立ち絵の選択はこの PC のまま（立ち絵は zip の値）
         let (b, mine) = mine_db("backup_colors_b");
-        let r = import_entries(&b, &entries, &tmp.join("bgs")).unwrap();
+        let r = import_entries(&b, &entries, &tmp.join("bgs"), &nd()).unwrap();
         assert_eq!(r.settings.skin.colors, s.skin.colors);
         assert_eq!(store::load(&b).skin.colors, s.skin.colors);
         assert_eq!(r.settings.skin.active_skin_id, mine.skin.active_skin_id);
         assert_eq!(r.settings.theme, "light");
         // 手の色の無い PC から書き出した zip（空の組）：読み込むと手の色が外れる
-        let (entries, _) = export_entries(&a, &AppSettings::default(), &tmp.join("no-bg")).unwrap();
+        let (entries, _) = export_entries(&a, &AppSettings::default(), &tmp.join("no-bg"), &nd()).unwrap();
         let (b, _) = mine_db("backup_colors_empty");
-        assert!(import_entries(&b, &entries, &tmp.join("bgs")).unwrap().settings.skin.colors.is_empty());
+        assert!(import_entries(&b, &entries, &tmp.join("bgs"), &nd()).unwrap().settings.skin.colors.is_empty());
         assert!(store::load(&b).skin.colors.is_empty());
         // 項目の無い zip（3.9.1 までの形・skin ごと無い形）：この PC の手の色を変えない
         let v391 = br#"{"theme":"light","skin":{"activeSkinId":"from-other-pc","avatar":"skin","characterVisible":true,"characterScale":1.2,"safeModeNextStart":false}}"#;
@@ -831,7 +981,7 @@ mod tests {
         for (i, json) in [&v391[..], &no_skin[..]].into_iter().enumerate() {
             let (b, mine) = mine_db(&format!("backup_colors_old_{i}"));
             let entries = vec![manifest(), zip::Entry { name: "settings.json".into(), data: json.to_vec() }];
-            let r = import_entries(&b, &entries, &tmp.join("bgs")).unwrap();
+            let r = import_entries(&b, &entries, &tmp.join("bgs"), &nd()).unwrap();
             assert_eq!(r.settings.theme, "light", "{i}");
             assert_eq!(r.settings.skin.colors, mine.skin.colors, "{i}");
             assert_eq!(store::load(&b).skin.colors, mine.skin.colors, "{i}");
@@ -847,7 +997,7 @@ mod tests {
         for (name, json, want) in cases {
             let (b, _) = mine_db(&format!("backup_colors_bad_{name}"));
             let entries = vec![manifest(), zip::Entry { name: "settings.json".into(), data: json.to_vec() }];
-            let r = import_entries(&b, &entries, &tmp.join("bgs")).unwrap_or_else(|e| panic!("{name}: {}", e.detail));
+            let r = import_entries(&b, &entries, &tmp.join("bgs"), &nd()).unwrap_or_else(|e| panic!("{name}: {}", e.detail));
             assert_eq!(r.settings.theme, "light", "{name}");
             let want: crate::skins::colors::Colors = want.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
             assert_eq!(r.settings.skin.colors, want, "{name}");
@@ -881,28 +1031,28 @@ mod tests {
         let mut s = AppSettings::default();
         s.theme = "light".into();
         s.skin.icons = icons_of(&[("IconPlay", "default", "png"), ("IconStar", "filled", "webp"), ("AppTray", "default", "png")]);
-        let (entries, _) = export_entries(&a, &s, &tmp.join("no-bg")).unwrap();
+        let (entries, _) = export_entries(&a, &s, &tmp.join("no-bg"), &nd()).unwrap();
         let j: serde_json::Value = serde_json::from_slice(&entries.iter().find(|e| e.name == "settings.json").unwrap().data).unwrap();
         assert_eq!(j["skin"]["icons"], serde_json::json!({"AppTray": {"default": "png"}, "IconPlay": {"default": "png"}, "IconStar": {"filled": "webp"}}));
         // 画像は入らない（zip に入るのは決まったファイルと背景だけ）
         assert!(entries.iter().all(|e| !e.name.starts_with("icons")), "{:?}", entries.iter().map(|e| &e.name).collect::<Vec<_>>());
         // 読み込み：置き換わる。スキンの選択はこの PC のまま
         let (b, mine) = mine_db("backup_icons_b");
-        let r = import_entries(&b, &entries, &tmp.join("bgs")).unwrap();
+        let r = import_entries(&b, &entries, &tmp.join("bgs"), &nd()).unwrap();
         assert_eq!(r.settings.skin.icons, s.skin.icons);
         assert_eq!(store::load(&b).skin.icons, s.skin.icons);
         assert_eq!(r.settings.skin.active_skin_id, mine.skin.active_skin_id);
         // 手のアイコンの無い PC から書き出した zip（空の組）：外れる
-        let (entries, _) = export_entries(&a, &AppSettings::default(), &tmp.join("no-bg")).unwrap();
+        let (entries, _) = export_entries(&a, &AppSettings::default(), &tmp.join("no-bg"), &nd()).unwrap();
         let (b, _) = mine_db("backup_icons_empty");
-        assert!(import_entries(&b, &entries, &tmp.join("bgs")).unwrap().settings.skin.icons.is_empty());
+        assert!(import_entries(&b, &entries, &tmp.join("bgs"), &nd()).unwrap().settings.skin.icons.is_empty());
         // 項目の無い zip（3.10.0 までの形・skin ごと無い形）：この PC のまま
         let v3100 = br##"{"theme":"light","skin":{"activeSkinId":"from-other-pc","avatar":"skin","characterVisible":true,"characterScale":1.2,"safeModeNextStart":false,"colors":{"--c-bg":"#000000"}}}"##;
         let no_skin = br#"{"theme":"light"}"#;
         for (i, json) in [&v3100[..], &no_skin[..]].into_iter().enumerate() {
             let (b, mine) = mine_db(&format!("backup_icons_old_{i}"));
             let entries = vec![manifest(), zip::Entry { name: "settings.json".into(), data: json.to_vec() }];
-            let r = import_entries(&b, &entries, &tmp.join("bgs")).unwrap();
+            let r = import_entries(&b, &entries, &tmp.join("bgs"), &nd()).unwrap();
             assert_eq!(r.settings.theme, "light", "{i}");
             assert_eq!(r.settings.skin.icons, mine.skin.icons, "{i}");
             assert_eq!(store::load(&b).skin.icons, mine.skin.icons, "{i}");
@@ -917,7 +1067,7 @@ mod tests {
         for (name, json, want) in cases {
             let (b, _) = mine_db(&format!("backup_icons_bad_{name}"));
             let entries = vec![manifest(), zip::Entry { name: "settings.json".into(), data: json.to_vec() }];
-            let r = import_entries(&b, &entries, &tmp.join("bgs")).unwrap_or_else(|e| panic!("{name}: {}", e.detail));
+            let r = import_entries(&b, &entries, &tmp.join("bgs"), &nd()).unwrap_or_else(|e| panic!("{name}: {}", e.detail));
             assert_eq!(r.settings.skin.icons, icons_of(want), "{name}");
             assert_eq!(store::load(&b).skin.icons, icons_of(want), "{name}: saved");
         }
@@ -944,14 +1094,14 @@ mod tests {
         let a = Db::open_memory("backup_outputs_a").unwrap();
         db::settings::set(&a, OUTPUTS_KEY, &outputs_json(true, 300)).unwrap();
         crate::playback::outputs::save_mode(&a, crate::playback::outputs::Mode::Detail).unwrap();
-        let (entries, r) = export_entries(&a, &AppSettings::default(), Path::new("no-bg")).unwrap();
+        let (entries, r) = export_entries(&a, &AppSettings::default(), Path::new("no-bg"), &nd()).unwrap();
         assert!(r.outputs);
         assert!(entries.iter().any(|e| e.name == "outputs.json"));
         assert!(entries.iter().all(|e| !e.name.contains("mode")));
         let b = Db::open_memory("backup_outputs_b").unwrap();
         let before = serde_json::json!({"version": 1, "slots": [null, null, null], "master": {"normal": 1.0, "detail": 1.0}, "remembered": []});
         db::settings::set(&b, OUTPUTS_KEY, &before).unwrap();
-        let imp = import_entries(&b, &entries, Path::new("no-bg")).unwrap();
+        let imp = import_entries(&b, &entries, Path::new("no-bg"), &nd()).unwrap();
         assert!(imp.report.outputs);
         let o = imp.outputs.unwrap();
         assert!(o.slots.iter().flatten().all(|s| !s.on));
@@ -971,12 +1121,12 @@ mod tests {
     fn old_zip_without_outputs_leaves_outputs_alone() {
         let b = Db::open_memory("backup_outputs_old").unwrap();
         let entries = vec![manifest(), zip::Entry { name: "settings.json".into(), data: br#"{"theme":"light"}"#.to_vec() }];
-        let imp = import_entries(&b, &entries, Path::new("no-bg")).unwrap();
+        let imp = import_entries(&b, &entries, Path::new("no-bg"), &nd()).unwrap();
         assert!(imp.outputs.is_none());
         assert!(!imp.report.outputs);
         assert_eq!(imp.settings.theme, "light");
         // 書き出しも、DB に出力先の設定が無ければ入れない
-        let (entries, r) = export_entries(&b, &AppSettings::default(), Path::new("no-bg")).unwrap();
+        let (entries, r) = export_entries(&b, &AppSettings::default(), Path::new("no-bg"), &nd()).unwrap();
         assert!(!r.outputs && entries.iter().all(|e| e.name != "outputs.json"));
     }
 
@@ -1008,7 +1158,7 @@ mod tests {
                 good_pl.clone(),
                 zip::Entry { name: "outputs.json".into(), data },
             ];
-            let e = import_entries(&db, &entries, Path::new("no-bg")).err().unwrap_or_else(|| panic!("{name}: imported"));
+            let e = import_entries(&db, &entries, Path::new("no-bg"), &nd()).err().unwrap_or_else(|| panic!("{name}: imported"));
             assert_eq!(e.kind, ErrorKind::UnsupportedFormat, "{name}");
             assert!(e.detail.contains("outputs.json"), "{name}: {}", e.detail);
             assert!(import::library_folders(&db).is_empty(), "{name}: folders added");

@@ -49,16 +49,10 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         }
         b.build()?;
     }
-    let paths = Paths {
-        thumbs_dir: data_dir.join("artwork").join("embedded"),
-        art_dir: data_dir.join("artwork").join("external"),
-        bg_dir: data_dir.join("backgrounds"),
-        data_dir: data_dir.clone(),
-    };
-    for d in [&paths.data_dir, &paths.thumbs_dir, &paths.art_dir, &paths.bg_dir, &data_dir.join("skins"), &data_dir.join("avatars"), &data_dir.join("icons")] {
-        std::fs::create_dir_all(d)?;
-    }
+    let paths = data_paths(&data_dir);
+    // ログを先に始める（v3.14.0：prepare_data_dirs が前の立ち絵を戻したことをログに残すため。ログは logs\ だけを作る）
     logging::init(data_dir.join("logs"));
+    prepare_data_dirs(&paths)?;
     // 画面が読める画像は、データフォルダの artwork と backgrounds の中だけ（v3.1.1。ペネトレーションテスト v3.0.2 の14）。
     // 設定（tauri.conf.json）の $APPDATA/artwork・$APPDATA/backgrounds に加え、置き場所を変えたときもそこだけを許す。
     // データフォルダ全体（library.db・logs・lyrics・webview）は許さない
@@ -91,7 +85,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let mut settings = settings::store::load(&db);
     // v3.9.1：見本の立ち絵「くじら」を一度だけ入れる（新しく入れた人は、使う立ち絵にも選ぶ）。v3.13.0 から「ペンギン」も一度だけ入れる（選ばない）。
     // 画面が最初に描く前（AppState に置く前）
-    skins::sample::install_at_start(&db, &skins::Dirs::new(&data_dir), fresh_install, &mut settings);
+    start_avatars(&db, &skins::Dirs::new(&data_dir), fresh_install, &mut settings);
     let controller = playback::Controller::new(db.clone());
     controller.add_listener(Arc::new(UiEmitter(handle.clone())));
 
@@ -157,6 +151,37 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
 /// v3.2.0：入っているスキン（skins）。確認待ちの一時の場所（skins-staging）は入れない。
 /// v3.9.0：登録した立ち絵（avatars）。作る途中の一時の場所（avatars-staging）は入れない。
 /// v3.11.0：手で入れたアイコン（icons）。書く途中の一時の場所（icons-staging）は入れない
+/// データの置き場所の中の決まった場所（v3.14.0 で setup から切り出した。テストも同じものを使う）
+pub(crate) fn data_paths(data_dir: &std::path::Path) -> Paths {
+    Paths {
+        thumbs_dir: data_dir.join("artwork").join("embedded"),
+        art_dir: data_dir.join("artwork").join("external"),
+        bg_dir: data_dir.join("backgrounds"),
+        data_dir: data_dir.to_path_buf(),
+    }
+}
+
+/// 起動のときに、データの置き場所のフォルダを用意する（setup の最初。v3.14.0 で切り出した）。
+/// **`avatars\` を作る前に**、設定の読み込みの立ち絵の入れ替えの途中で落ちた形（`avatars\` が無く、前の立ち絵が
+/// `avatars-staging\replaced-…` にだけある）を戻す（`recover_interrupted`）。作ってからでは「`avatars\` がある」になって戻せず、
+/// あとの掃除で前の立ち絵が消えていた（検査 2 回目の指摘。起動で `avatars\` を作るのはここだけ。ほかに作るのは立ち絵を作るとき）
+pub(crate) fn prepare_data_dirs(paths: &Paths) -> std::io::Result<()> {
+    let data_dir = &paths.data_dir;
+    skins::avatars::backup::recover_interrupted(&skins::Dirs::new(data_dir));
+    for d in [data_dir, &paths.thumbs_dir, &paths.art_dir, &paths.bg_dir, &data_dir.join("skins"), &data_dir.join("avatars"), &data_dir.join("icons")] {
+        std::fs::create_dir_all(d)?;
+    }
+    Ok(())
+}
+
+/// 起動のとき（DB を開いて設定を読んだあと、AppState に置く前）の立ち絵の用意（v3.14.0 で切り出した）。
+/// 立ち絵の一時の場所を片付け（`clean_staging`。頭でもう一度 `recover_interrupted` を通す）、見本の立ち絵を一度だけ入れる
+/// （v3.9.1 のくじら・v3.13.0 のペンギン。新しく入れた人は、くじらを使う立ち絵にも選ぶ）。runtime::startup の clean_staging は残す（重ねても同じ）
+pub(crate) fn start_avatars(db: &db::Db, dirs: &skins::Dirs, fresh_install: bool, settings: &mut settings::store::AppSettings) {
+    skins::avatars::clean_staging(dirs);
+    skins::sample::install_at_start(db, dirs, fresh_install, settings);
+}
+
 pub(crate) fn asset_dirs(data_dir: &std::path::Path) -> [std::path::PathBuf; 5] {
     [data_dir.join("artwork"), data_dir.join("backgrounds"), data_dir.join("skins"), data_dir.join("avatars"), data_dir.join("icons")]
 }

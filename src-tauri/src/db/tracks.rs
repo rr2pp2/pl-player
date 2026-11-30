@@ -204,6 +204,44 @@ pub(crate) fn legacy_fields(conn: &Connection, id: i64) -> AppResult<Option<Lega
         .optional()?)
 }
 
+/// 手で直した印のビットの全部（`LegacyFields` の7項目。曲名 1 … コメント 64）。v3.14.0：設定の zip の印は、この外のビットがあれば断る
+pub const MANUAL_EDIT_FIELDS_ALL: i64 = (1 << 7) - 1;
+
+/// v3.14.0：手で直した印の全部を、曲のパスと組にして返す（設定の書き出し。パスの順。知らないビットは落とし、0 になる行は出さない）
+pub fn manual_edits_by_path(db: &Db) -> AppResult<Vec<(String, i64)>> {
+    let conn = db.reader();
+    let mut stmt = conn.prepare(
+        "SELECT t.path, m.fields & ?1 FROM tag_manual_edits m JOIN tracks t ON t.id = m.track_id
+         WHERE m.fields & ?1 != 0 ORDER BY t.path",
+    )?;
+    let rows = stmt.query_map([MANUAL_EDIT_FIELDS_ALL], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
+/// v3.14.0：設定の読み込み。この PC のライブラリにある曲（パスで引く。お気に入りと同じ）に、手で直した印を足す（前の印に OR。消さない）。
+/// 1つのトランザクションで書き、（印を足した曲の数, 無かった曲の数）を返す。どちらも曲で数える（同じパスの行が2つあっても1曲。
+/// v3.14.0 の直し：前は行で数えていた）。パスは完全に同じものだけ（お気に入りと同じ）。ビットの確かめは呼び出し側（`settings::backup`）
+pub fn add_manual_edits_by_paths(db: &Db, marks: &[(String, i64)]) -> AppResult<(usize, usize)> {
+    let mut conn = db.writer();
+    let tx = conn.transaction()?;
+    let mut applied = std::collections::HashSet::new();
+    let mut missing = std::collections::HashSet::new();
+    for (path, fields) in marks {
+        let id: Option<i64> = tx.query_row("SELECT id FROM tracks WHERE path = ?1", [path], |r| r.get(0)).optional()?;
+        match id {
+            Some(id) => {
+                mark_manual_edits(&tx, id, *fields)?;
+                applied.insert(id);
+            }
+            None => {
+                missing.insert(path.as_str());
+            }
+        }
+    }
+    tx.commit()?;
+    Ok((applied.len(), missing.len()))
+}
+
 /// 編集画面で手で変えた項目に印を付ける（v3.5.0。`fields` は `LegacyFields` の並びのビット。前の印に足す）。
 /// 古い文字コードの読み直し（`library::legacy_reread`）は、印の付いた項目を書き換えない
 pub fn mark_manual_edits(conn: &Connection, id: i64, fields: i64) -> AppResult<()> {

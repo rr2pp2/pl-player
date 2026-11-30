@@ -1,6 +1,7 @@
 // エラー種別 → 日本語の文。言い回しはここ1か所で直す（Rust 側では日本語の文を作らない）。
 import type {
   AppError,
+  BackupReport,
   ErrorCode,
   InboxReport,
   LegacyRereadProgress,
@@ -75,6 +76,10 @@ export const errorText: Record<ErrorCode, string> = {
   track_removed_before_save: "この曲はライブラリから外されたので、保存しませんでした（曲ファイルは変えていません）。",
   // 同時再生（v3.8.0）。断ったときは何も変えていない
   output_invalid: "出力先を変えられませんでした（出力先は3つまで・同じデバイスは1つの出力先にだけ入れられます）。",
+  // 設定のバックアップ（v3.14.0）
+  settings_avatars_invalid: "zip の立ち絵に使えないものがあったので、何も読み込みませんでした（30 体まで。画像と名前は「＋ 立ち絵を追加…」と同じ決まり）。この PC の設定と立ち絵はそのままです。",
+  settings_avatars_folder: "この PC の立ち絵のフォルダを入れ替えられなかったので、何も読み込みませんでした（ほかのアプリが立ち絵の画像を開いている・フォルダがリンク など）。zip は読めます。立ち絵の画像を開いているアプリを閉じてから、もう一度お試しください。この PC の設定と立ち絵はそのままです。",
+  settings_too_large: "設定の zip が大きすぎるので、書き出しませんでした（読み込めるのは 96MB まで）。大きな立ち絵や背景の画像を減らしてから、もう一度お試しください。",
   other: "処理を完了できませんでした。",
 };
 
@@ -432,4 +437,49 @@ export const yearlyEmptyText = `まだ再生の記録がありません。${YEAR
 export function yearlyStartNote(t: { since: number; startedAt: number | null; ranked: number }): string | null {
   if (t.ranked === 0 || t.startedAt === null || t.startedAt <= t.since) return null;
   return `${YEARLY_SINCE_VERSION} から数え始めたので、${yearlyDate(t.startedAt)}より前の再生は入っていません。`;
+}
+
+// ---------------- 設定のバックアップ（zip）。v3.14.0 で SettingsView.tsx から移した（立ち絵と手で直した印を足した） ----------------
+
+/** 「読み込む…」を押したとき、ファイルを選ぶ前に出す確認（危険な確認：最初のフォーカスは「キャンセル」） */
+export const settingsImportConfirm = {
+  title: "設定を読み込む",
+  body:
+    "テーマ・背景・UI 設定・ショートカットは読み込んだ内容で置き換わります。プレイリストは追加し、お気に入りと手で直したタグの印は足します。" +
+    "zip に立ち絵が入っているとき（3.14.0 から書き出した zip）は、この PC の立ち絵を全部消して、zip の立ち絵に置き換えます（元に戻せません。前の版で書き出した zip では、立ち絵は今のままです）。" +
+    "「歌詞をネットから取る」と「ごみ箱へ移す」ボタンは、読み込んだ内容にかかわらずオフになります（使うときは、この画面でオンにしてください）。",
+  ok: "読み込むファイルを選ぶ",
+};
+
+/** 設定の欄の説明（対象と、人に渡すときの注意） */
+export const settingsBackupHint =
+  "対象：テーマ・背景・UI 設定・ショートカット・プレイリスト・お気に入り・ライブラリ設定・出力先・追加した立ち絵（画像も）・手で直したタグの印（1つの zip）。歌詞とスキンは入りません（着せ替えの選択は、読み込んでも今のまま）。" +
+  "再生デバイスの名前と立ち絵の画像が入るので、人に渡すときは気をつけてください。「歌詞をネットから取る」と「ごみ箱へ移す」ボタンは、読み込むと常にオフになります。隠した項目と設定のタブの並びは入ります。";
+
+/** 書き出し・読み込みのあとの知らせ（出す順） */
+export function backupReportTexts(r: BackupReport, kind: "export" | "import"): { level: "info" | "error"; text: string }[] {
+  const out: { level: "info" | "error"; text: string }[] = [];
+  if (kind === "export") {
+    out.push({
+      level: "info",
+      text: `設定を書き出しました（プレイリスト${r.playlists}件・お気に入り${r.favorites}曲・フォルダ${r.folders}件・立ち絵${r.avatars}体・手で直したタグの印${r.tagEdits}曲）`,
+    });
+    if (r.avatarsSkipped > 0) out.push({ level: "error", text: `読めない立ち絵 ${r.avatarsSkipped} 体は、zip に入れませんでした。` });
+    return out;
+  }
+  const avatars = r.avatarsReplaced ? `・立ち絵${r.avatars}体（この PC の立ち絵と置き換え）` : "";
+  const marks = r.tagEdits > 0 ? `・手で直したタグの印${r.tagEdits}曲` : "";
+  out.push({ level: "info", text: `設定を読み込みました（プレイリスト${r.playlists}件・フォルダ${r.folders}件${avatars}${marks}）` });
+  if (r.foldersRejected > 0) out.push({ level: "error", text: `ネットワーク上の場所なので、ライブラリのフォルダ ${r.foldersRejected} 件を入れませんでした。` });
+  if (r.backgroundRejected) out.push({ level: "error", text: "背景画像は画像として読めなかったので、読み込みませんでした。" });
+  const miss = r.playlistTracksMissing + r.favoritesMissing + r.tagEditsMissing;
+  if (miss > 0) {
+    const parts = [`プレイリスト ${r.playlistTracksMissing}`, `お気に入り ${r.favoritesMissing}`];
+    if (r.tagEditsMissing > 0) parts.push(`手で直したタグの印 ${r.tagEditsMissing}`);
+    out.push({
+      level: "error",
+      text: `この PC のライブラリに見つからない曲が ${miss} 件ありました（${parts.join("・")}）。曲の場所が違う可能性があります。`,
+    });
+  }
+  return out;
 }

@@ -63,6 +63,10 @@ export type ErrorCode =
   // タグの編集画面の保存（v3.6.0）
   | "track_removed_before_save"
   | "output_invalid"
+  // 設定のバックアップ（v3.14.0）。読み込みで断ったときは何も変えていない・書き出しで断ったときは何も書いていない
+  | "settings_avatars_invalid"
+  | "settings_avatars_folder"
+  | "settings_too_large"
   | "other";
 
 /** v3.3.0：曲をごみ箱へ移した結果。移せなかった曲は、ファイルもライブラリもそのまま */
@@ -459,6 +463,16 @@ export interface BackupReport {
   backgroundRejected: boolean;
   /** v3.8.0：出力先の設定を書き出した・読み込んだ（読み込んだときは一時停止して全部オフ） */
   outputs: boolean;
+  /** v3.14.0：立ち絵の数（書き出し：zip に入れた数。読み込み：zip から入れた数。avatarsReplaced が false のときは 0） */
+  avatars: number;
+  /** v3.14.0：読み込み：zip に立ち絵の欄（avatars/index.json）があり、この PC の立ち絵を zip のものに置き換えた */
+  avatarsReplaced: boolean;
+  /** v3.14.0：書き出し：読めないので zip に入れなかった立ち絵の数 */
+  avatarsSkipped: number;
+  /** v3.14.0：手で直したタグの印（書き出し：入れた曲の数。読み込み：この PC のライブラリにあって印を足した曲の数） */
+  tagEdits: number;
+  /** v3.14.0：読み込み：印のうち、この PC のライブラリに無かった曲の数 */
+  tagEditsMissing: number;
 }
 
 export interface AppInfo {
