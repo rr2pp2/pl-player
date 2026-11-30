@@ -3,6 +3,7 @@
 // v3.10.0：手で選ぶ色（重なり順・値の確かめ・選び窓の値の作り方・読みやすさの警告・「既定の見た目に戻す」で外れる道）。
 // v3.11.0：手で入れるアイコン（重なり順・枠が Rust と同じ・ドロップの振り分け・欄の作り・保存の道・ビルドした CSS での大きさ）。
 // v3.11.1：ビルドした CSS の値で計算しても基準に届かない組み合わせがソースと同じこと・設定画面の短い文字を言葉の切れ目で折り返すこと。
+// v3.13.1：Dark の選んだ行の面（ビルドした CSS でも 4.5）・立ち絵のカードの名前と説明の行の数・30 体いっぱいのときの「立ち絵を足す」の説明。
 // v3.12.0：「シャッフル再生」のボタンの枠（IconShufflePlay）。枠の場所・使うボタン・絵の順（手 → スキン → スキンの IconShuffle の default → 線）。
 //          取り込んだスキンの立ち絵のカード（説明にスキンの名前・削除すると消えること・「スキン」の印・切らずに折り返す）。取り込みの数の上限の値が文と同じ。
 // v3.12.1：立ち絵のカードの説明を「スキン『◯◯』の立ち絵」だけにし、欄の頭の説明は2文（同じ文を画面に2回出さない）。カードの高さを全部そろえ、ボタンを下の端に。
@@ -71,12 +72,18 @@ import { LIST_BELOW, listLayoutFor } from "../src/layout/density.ts";
 import { color as contrastColor, contrastWarnings, contrastWarningsOrError, evaluate, ratio } from "../src/skins/contrast.ts";
 import { warningRows } from "../src/skins/warnings.ts";
 import {
+  AVATAR_KEEPS_ON_SKIN_CHANGE,
   AVATAR_LEAD,
+  AVATAR_NAME_LINES,
   AVATAR_NAME_MAX,
+  AVATAR_TEXT_LINES,
+  avatarAddHint,
   avatarCardLabel,
+  avatarCardTip,
   avatarChoice,
   avatarNameOk,
   avatarNameReady,
+  avatarNoteLines,
   avatarPreviewText,
   avatarRows,
   canCreateAvatar,
@@ -1776,18 +1783,21 @@ test("v3.12.0：取り込んだスキンの立ち絵のカードは、説明に�
   assert.equal(avatarCardLabel(by("avatar"), false), "Poseを使う");
   assert.equal(avatarCardLabel(by("skin"), true), "スキンの立ち絵（使用中）");
   assert.equal(avatarCardLabel({ kind: "avatar", name: "", broken: "avatar_broken" }, false), "読めない立ち絵");
-  // 画面：印は「スキン」の一覧の札と同じ部品（.skin-tag）で、v3.12.1 から名前と同じ行。説明はどのカードも wrap を付けて切らない（全文が見えるので title は付けない）
+  // 画面：印は「スキン」の一覧の札と同じ部品（.skin-tag）で、v3.12.1 から名前と同じ行。説明はどのカードも wrap を付ける。
+  // v3.13.1 から名前と説明は行の数で切ることがあり、切れたときは自前の吹き出し（Tip）で全部を出す（title は付けない）
   const view = read("../src/views/SettingsAvatars.tsx");
   assert.ok(view.includes("aria-label={avatarCardLabel(r, on)}"));
-  assert.ok(view.includes('<div className="skin-meta wrap">{r.note}</div>'));
-  assert.ok(!view.includes("title={r.note}"));
-  assert.match(view, /<div className="avatar-card-head">\s*<span className="skin-name">\{r\.name\}<\/span>\s*\{r\.badge \? <span className="skin-tag">\{r\.badge\}<\/span> : null\}\s*<\/div>/);
+  assert.ok(view.includes('<div className="skin-meta wrap" ref={noteRef}>{r.note}</div>'));
+  assert.ok(!view.includes("title={r.note}") && !view.includes("title={r.name}"));
+  assert.match(view, /<div className="avatar-card-head">\s*<span className="skin-name" ref=\{nameRef\}>\{r\.name\}<\/span>\s*\{r\.badge \? <span className="skin-tag">\{r\.badge\}<\/span> : null\}\s*<\/div>/);
   assert.ok(read("../src/views/SettingsSkins.tsx").includes('<span className="skin-tag">削除不可</span>'));
   // 削除のボタンは登録した立ち絵だけ（スキンの立ち絵はスキンを削除すると一緒に消える）
-  assert.match(view, /\{r\.kind === "avatar" \? \(\s*<button className="btn danger" onClick=\{\(\) => void del\(r\)\}>/);
+  // v3.13.1 からカードは AvatarCard の部品で、削除は AvatarsField の del を onDelete で受け取る
+  assert.match(view, /\{r\.kind === "avatar" \? \(\s*<button className="btn danger" onClick=\{\(\) => props\.onDelete\(r\)\}>/);
+  assert.ok(view.includes("onDelete={(x) => void del(x)}"));
 });
 
-test("v3.12.0：取り込んだスキンの立ち絵のカードの説明は、省略記号で切らずに言葉の切れ目で折り返す（ソースとビルドした CSS）", () => {
+test("v3.12.0：取り込んだスキンの立ち絵のカードの説明は、言葉の切れ目で折り返す（ソースとビルドした CSS。v3.13.1 から行の数で切ることがある。下のテスト）", () => {
   const flat = (css: string) => css.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\s+/g, "");
   const rulesFor = (css: string, sel: string) =>
     [...flat(css).matchAll(/([^{}]+)\{([^{}]*)\}/g)].filter((r) => r[1].split(",").includes(sel)).map((r) => r[2]);
@@ -1842,8 +1852,8 @@ test("v3.12.0：「立ち絵」の欄のカードは左に絵・右に名前・�
   assert.ok(view.includes('<div className="skin-grid avatar-grid" role="group" aria-label="使う立ち絵（カードを押すと切り替わります）">'));
   assert.ok(view.includes('className={"skin-card avatar-card" + (on ? " active" : "")'));
   assert.ok(view.includes('<div className="skin-preview avatar-card-preview" aria-hidden="true">'));
-  const card = view.slice(view.indexOf("<RowPreview row={r} skinStill={skinStill} />"), view.indexOf("        })}", view.indexOf("<RowPreview row={r}")));
-  const order = ['<div className="avatar-card-body">', '<span className="skin-name">{r.name}</span>', '<span className="skin-tag">{r.badge}</span>', '<div className="skin-meta wrap">{r.note}</div>', 'className="error-text"', '<div className="skin-actions">'];
+  const card = view.slice(view.indexOf("<RowPreview row={r} skinStill={props.skinStill} />"), view.indexOf("    </Tip>", view.indexOf("<RowPreview row={r}")));
+  const order = ['<div className="avatar-card-body">', '<span className="skin-name" ref={nameRef}>{r.name}</span>', '<span className="skin-tag">{r.badge}</span>', '<div className="skin-meta wrap" ref={noteRef}>{r.note}</div>', 'className="error-text"', '<div className="skin-actions">'];
   let at = 0;
   for (const part of order) {
     const i = card.indexOf(part, at);
@@ -1851,7 +1861,7 @@ test("v3.12.0：「立ち絵」の欄のカードは左に絵・右に名前・�
     at = i;
   }
   // ボタン・カード全体を押す・キー・読み上げは今のまま
-  for (const t of ["cardClickSwitches(r, on, !!(e.target as HTMLElement).closest(\"button\"))", "cardKeySwitches(e.key, r, on, e.target === e.currentTarget)", 'role="button"', "aria-pressed={on}", ">\n                      使用中"]) {
+  for (const t of ["cardClickSwitches(r, on, !!(e.target as HTMLElement).closest(\"button\"))", "cardKeySwitches(e.key, r, on, e.target === e.currentTarget)", 'role="button"', "aria-pressed={on}", ">\n                使用中"]) {
     assert.ok(view.includes(t), t);
   }
   // 「スキン」の一覧のカードは今のまま（avatar-card を付けない・説明は1行）
@@ -1870,9 +1880,9 @@ test("v3.12.0：「立ち絵」の欄のカードは左に絵・右に名前・�
     for (const d of ["flex:none", "width:72px", "height:96px"]) assert.ok(pv.includes(d), `${d}: ${pv}`);
     const body = rulesFor(css, ".avatar-card-body");
     for (const d of ["min-width:0", "flex-direction:column"]) assert.ok(body.includes(d), `${d}: ${body}`);
-    // 名前も切らずに、言葉の切れ目で折り返す
+    // 名前は言葉の切れ目で折り返す（v3.13.1 から2行まで。下のテスト）
     const name = rulesFor(css, ".avatar-card.skin-name");
-    assert.ok(name.includes("white-space:normal") && !name.includes("ellipsis"), name);
+    assert.ok(name.includes("white-space:normal") && !name.includes("text-overflow:ellipsis"), name);
     const phrase = rulesFor(css, ".settings.avatar-card.skin-name");
     assert.ok(phrase.includes("word-break:auto-phrase") && phrase.includes("overflow-wrap:anywhere"), phrase);
   }
@@ -1887,7 +1897,7 @@ test("v3.12.0：「立ち絵」の欄のカードは左に絵・右に名前・�
   assert.ok(rulesFor(base, ".skin-actions").includes("flex-wrap:wrap"));
 });
 
-test("v3.12.0：「スキンの立ち絵」の説明は、立ち絵の無いスキンのとき「（いまは無し）」まで全文出す（どのカードの説明も省略記号で切らない）", () => {
+test("v3.12.0：「スキンの立ち絵」の説明は、立ち絵の無いスキンのとき「（いまは無し）」まで全文出す（名前が1行のカードの説明は2行まで出す。v3.13.1）", () => {
   const none = avatarRows({ skins: [], avatars: [], max: 30 }, "Shape Colors", false)[0];
   assert.equal(none.note, "当てているスキンに立ち絵があれば出します（いまは無し）");
   const has = avatarRows({ skins: [], avatars: [], max: 30 }, "ペンギン（見本）", true)[0];
@@ -1895,7 +1905,9 @@ test("v3.12.0：「スキンの立ち絵」の説明は、立ち絵の無いス�
   // 説明の要素はカードの種類によらず1つで、wrap が付く（種類で分けない）
   const view = read("../src/views/SettingsAvatars.tsx");
   assert.equal((view.match(/className="skin-meta/g) ?? []).length, 1);
-  assert.ok(view.includes('<div className="skin-meta wrap">{r.note}</div>'));
+  assert.ok(view.includes('<div className="skin-meta wrap" ref={noteRef}>{r.note}</div>'));
+  // 「スキンの立ち絵」の名前は短い決まった文（1行）なので、説明は2行まで出る
+  assert.equal(avatarNoteLines(1), 2);
 });
 
 test("v3.12.0：説明が空なら行を作らない。絵の無い「スキンの立ち絵」の枠は「出さない」と同じ「なし」", () => {
@@ -1903,7 +1915,7 @@ test("v3.12.0：説明が空なら行を作らない。絵の無い「スキン�
   // 読めない立ち絵は説明が空 → 説明の要素を出さない（名前と理由の間に空の行を作らない）
   const rows = avatarRows({ skins: [], avatars: [{ id: "00000000000000aa", name: "", preview: null, hasStopped: false, animated: false, broken: "avatar_broken" as const }], max: 30 }, null, false);
   assert.equal(rows[2].note, "");
-  assert.ok(view.includes('{r.note ? <div className="skin-meta wrap">{r.note}</div> : null}'));
+  assert.ok(view.includes('{r.note ? <div className="skin-meta wrap" ref={noteRef}>{r.note}</div> : null}'));
   // 絵の枠の文字：「出さない」と、立ち絵の無いスキンを当てているときの「スキンの立ち絵」は「なし」。ほかは空
   assert.equal(avatarPreviewText("none"), "なし");
   assert.equal(avatarPreviewText("skin"), "なし");
@@ -1934,11 +1946,13 @@ test("v3.12.1：スキンの立ち絵のカードの説明は「スキン『◯�
   // 見出しのすぐ下に1回だけ（色・アイコンの欄と同じ .hint-text の形）
   assert.ok(view.includes('<h4 className="skin-subhead">立ち絵</h4>\n      <p className="hint-text">{AVATAR_LEAD}</p>'));
   assert.equal((view.match(/\{AVATAR_LEAD\}/g) ?? []).length, 1);
-  // 「スキンを替えても、選んだ立ち絵はそのままです。」は画面に1回だけ（「立ち絵を足す」の説明）。欄の頭の説明には書かない
-  const lead = read("../src/skins/avatars.ts");
+  // 「スキンを替えても、選んだ立ち絵はそのままです。」は画面に1回だけ（「立ち絵を足す」の説明。v3.13.1 から avatarAddHint が付ける）。
+  // 欄の頭の説明には書かない
   const same = "スキンを替えても、選んだ立ち絵はそのままです。";
-  assert.equal(view.split(same).length - 1, 1);
-  assert.ok(!AVATAR_LEAD.includes(same) && !lead.includes(`"${same}`));
+  assert.equal(AVATAR_KEEPS_ON_SKIN_CHANGE, same);
+  assert.ok(!view.includes(same));
+  assert.equal((view.match(/\{avatarAddHint\(list\)\}/g) ?? []).length, 1);
+  assert.ok(!AVATAR_LEAD.includes(same));
   // 操作の説明（カードを押すと切り替わる）は、欄の読み上げの名前に残す（目に見える説明からは外した）
   assert.ok(!AVATAR_LEAD.includes("カードを押"));
   assert.ok(view.includes('aria-label="使う立ち絵（カードを押すと切り替わります）"'));
@@ -1958,13 +1972,162 @@ test("v3.12.1：立ち絵のカードは全部同じ高さ（行は全部 1fr。
     assert.ok(c.includes("align-items:stretch"), c);
     assert.ok(rulesFor(css, ".avatar-card-body").includes("flex:1"));
     assert.ok(rulesFor(css, ".skin-actions").includes("margin-top:auto"));
-    // 名前と印は同じ行（入らなければ印を次の行へ）
+    // 名前と印は同じ行（v3.13.1 から、名前が2行でも印は次の行へ送らず、名前の1行目の横）
     const head = rulesFor(css, ".avatar-card-head");
-    for (const d of ["display:flex", "flex-wrap:wrap", "align-items:center"]) assert.ok(head.includes(d), `${d}: ${head}`);
+    for (const d of ["display:flex", "flex-wrap:nowrap", "align-items:baseline"]) assert.ok(head.includes(d), `${d}: ${head}`);
+    assert.ok(rulesFor(css, ".avatar-card-head.skin-tag").includes("flex:none"));
     // 絵の枠は 96px（カードの基準の高さ：96 ＋ 内側 9×2 ＋ 縁 1×2 ＝ 116px）
     assert.ok(rulesFor(css, ".avatar-card.avatar-card-preview").includes("height:96px"));
   }
   assert.equal(96 + 9 * 2 + 1 * 2, 116);
   const view = read("../src/views/SettingsAvatars.tsx");
   assert.ok(!view.includes('<div className="skin-tags">'), "the badge sits on the name row");
+});
+
+// ---------------- v3.13.1：立ち絵のカードの名前と説明の行の数・30 体いっぱいのときの説明・Dark の選んだ行 ----------------
+
+test("v3.13.1：立ち絵のカードの名前は2行まで、名前と説明を合わせて3行まで（入らない分は「…」）。長い名前でもカードはふつうの高さ（116px）", () => {
+  assert.equal(AVATAR_NAME_LINES, 2);
+  assert.equal(AVATAR_TEXT_LINES, 3);
+  assert.equal(avatarNoteLines(1), 2);
+  assert.equal(avatarNoteLines(2), 1);
+  // 測った値が崩れていても（0・NaN・3行以上・小数）、説明は1行か2行
+  for (const n of [0, NaN, 3, 1.4, 1.6, 10]) assert.ok([1, 2].includes(avatarNoteLines(n)), String(n));
+  const flat = (css: string) => css.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\s+/g, "");
+  const rulesFor = (css: string, sel: string) =>
+    [...flat(css).matchAll(/([^{}]+)\{([^{}]*)\}/g)].filter((r) => r[1].split(",").includes(sel)).map((r) => r[2]).join(";");
+  for (const css of [read("../src/theme/base.css"), BUILT_CSS]) {
+    // 名前：折り返して2行まで（行の高さ 1.35）。説明：2行まで、名前が2行のカード（.note-one-line）では1行
+    const name = rulesFor(css, ".avatar-card.skin-name");
+    for (const d of ["display:-webkit-box", "-webkit-box-orient:vertical", "-webkit-line-clamp:2", "overflow:hidden", "white-space:normal", "line-height:1.35"]) {
+      assert.ok(name.includes(d), `${d}: ${name}`);
+    }
+    const note = rulesFor(css, ".avatar-card.skin-meta.wrap");
+    for (const d of ["display:-webkit-box", "-webkit-box-orient:vertical", "-webkit-line-clamp:2", "overflow:hidden"]) assert.ok(note.includes(d), `${d}: ${note}`);
+    assert.ok(rulesFor(css, ".avatar-card.note-one-line.skin-meta.wrap").includes("-webkit-line-clamp:1"));
+    // カードを包む吹き出しの包み（.tip-anchor）を格子の1枠にし、カードを枠いっぱいに広げる（高さがそろう）
+    assert.ok(rulesFor(css, ".avatar-grid>.avatar-card-tip").includes("display:flex"), rulesFor(css, ".avatar-grid>.avatar-card-tip"));
+    assert.ok(rulesFor(css, ".avatar-card-tip>.skin-card.avatar-card").includes("flex:1"));
+    // 高さをそろえる決まり（行は全部 1fr）は残す
+    assert.ok(rulesFor(css, ".avatar-grid").includes("grid-auto-rows:1fr"));
+  }
+  // 高さの見積もり：右の列は絵の枠と同じ 96px に収める。名前 14px×1.35、説明 12px×1.35、間 4px×2、ボタンの行 上の余白 4px＋ボタン 28px
+  const tokens = read("../src/theme/tokens.css");
+  const px = (v: string) => Number(new RegExp(`${v}:\\s*(\\d+)px`).exec(tokens)![1]);
+  const base = read("../src/theme/base.css");
+  assert.ok(rulesFor(base, ".avatar-card-body").includes("gap:4px"));
+  assert.ok(rulesFor(base, ".skin-actions").includes("padding-top:4px") && rulesFor(base, ".skin-actions.btn").includes("height:28px"));
+  const nameLine = px("--fs-settings") * 1.35;
+  const noteLine = px("--fs-small") * 1.35;
+  const body = (n: number, m: number) => n * nameLine + 4 + m * noteLine + 4 + 4 + 28;
+  assert.ok(body(2, 1) <= 96, String(body(2, 1)));
+  assert.ok(body(1, 2) <= 96, String(body(1, 2)));
+  // 3.13.0 のように名前を切らないと（2行の名前に2行の説明・3行の名前）、96px を超えてカードが高くなる（行の数を決める理由）
+  assert.ok(body(2, 2) > 96 && body(3, 1) > 96);
+  assert.equal(96 + 9 * 2 + 1 * 2, 116);
+  // 決まった文の説明は、名前が1行のカードでは切れない：格子が 280px 以上のとき（右の列 178px 以上）は、全角 12px で数えても2行に入る
+  // （格子がそれより狭いときは、headless の Chromium で測った値を仕様に書いた。250px 以上で切れない）
+  const rows = avatarRows({ skins: [], avatars: [{ id: "00000000000000ab", name: "Pose", preview: null, playingPreview: null, stoppedPreview: null, hasStopped: false, animated: false, broken: null }], max: 30 }, null, false);
+  for (const r of rows) assert.ok([...r.note].length * px("--fs-small") <= 2 * 178, r.note);
+});
+
+test("v3.13.1：名前か説明が切れたときだけ、カードに指を乗せると吹き出しで全部を出す（切れていなければ出さない。読み上げはカードの名前で足りる）", () => {
+  const row = { name: "とても長い名前のスキン", note: "スキン「とても長い名前のスキン」の立ち絵", broken: null };
+  assert.equal(avatarCardTip(row, false, false), null);
+  assert.equal(avatarCardTip(row, true, false), row.name);
+  // 名前も説明も切れたとき：名前の全部（説明の中のスキンの名前と同じ）
+  assert.equal(avatarCardTip(row, true, true), row.name);
+  // 説明だけが切れたとき（「スキンの立ち絵」の説明に入るスキンの名前など）：説明の全部
+  assert.equal(avatarCardTip(row, false, true), row.note);
+  assert.equal(avatarCardTip({ ...row, note: "" }, false, true), null);
+  assert.equal(avatarCardTip({ ...row, broken: "avatar_broken" as const }, true, true), null);
+  const view = read("../src/views/SettingsAvatars.tsx");
+  // カード全体を自前の吹き出し（Tip）で包み、下に出す。読み上げ（aria-describedby）は付けない（aria-label に全部が入っている）
+  assert.ok(view.includes('<Tip text={avatarCardTip(r, fit.nameCut, fit.noteCut)} place="below" describe={false} className="avatar-card-tip">'));
+  assert.ok(view.includes("aria-label={avatarCardLabel(r, on)}"));
+  assert.equal(avatarCardLabel({ kind: "avatar", name: "とても長い名前".repeat(5), broken: null }, false), "とても長い名前".repeat(5) + "を使う");
+  // 切れているかは、出したあとで測る（line-clamp で隠れた行があるか）。名前と説明の大きさが変わったら測り直す
+  // v3.13.1 の直し：縦（line-clamp で隠れた行）だけでなく、横（折れずに枠の端ではみ出した分）も数える
+  assert.ok(view.includes("const cut = (el: HTMLElement | null) => !!el && (el.scrollHeight > el.clientHeight + 1 || el.scrollWidth > el.clientWidth + 1);"));
+  assert.ok(view.includes("const ro = new ResizeObserver(measure);"));
+  assert.ok(view.includes("for (const el of [nameRef.current, noteRef.current]) if (el) ro.observe(el);"));
+  // 名前が2行なら説明を1行にする（.note-one-line）
+  assert.ok(view.includes("const noteOneLine = avatarNoteLines(fit.nameLines) === 1;"));
+  assert.ok(view.includes('(pickable ? " pickable" : "") + (noteOneLine ? " note-one-line" : "")'));
+  // カードは1つの部品で、一覧の行ごとに置く（key は選ぶ値）
+  assert.ok(view.includes("<AvatarCard key={r.choice} row={r} on={r.choice === choice} skinStill={skinStill} onEdit={edit} onDelete={(x) => void del(x)} />"));
+});
+
+test("v3.13.1：「立ち絵を足す」の説明は、30 体いっぱいのときも「スキンを替えても、選んだ立ち絵はそのままです。」を出す（いっぱいの知らせと両方）", () => {
+  const mk = (n: number) => ({
+    skins: [],
+    avatars: Array.from({ length: n }, (_, i) => ({
+      id: i.toString(16).padStart(16, "0"),
+      name: `A${i}`,
+      preview: null,
+      playingPreview: null,
+      stoppedPreview: null,
+      hasStopped: false,
+      animated: false,
+      broken: null,
+    })),
+    max: 30,
+  });
+  const free = avatarAddHint(mk(29));
+  const full = avatarAddHint(mk(30));
+  // 追加できるときは 3.13.0 と同じ文
+  assert.equal(free, "画像を選ぶだけで追加できます（zip は要りません）。追加しただけでは出しません（一覧のカードか「使う」で出します）。スキンを替えても、選んだ立ち絵はそのままです。");
+  // いっぱいのとき：知らせのあとに、同じ終わりの文（3.13.0 までは、ここでこの文が消えていた）
+  assert.equal(full, "登録できるのは 30 体までです。使わない立ち絵を削除してから追加してください。スキンを替えても、選んだ立ち絵はそのままです。");
+  // 一覧をまだ読んでいないときは、追加できるときと同じ文（3.13.0 と同じ）
+  assert.equal(avatarAddHint(null), free);
+  for (const t of [free, full]) {
+    assert.equal(t.split(AVATAR_KEEPS_ON_SKIN_CHANGE).length - 1, 1, t);
+    assert.ok(!/[。、][。、]/.test(t), t);
+  }
+  const view = read("../src/views/SettingsAvatars.tsx");
+  assert.ok(view.includes('<span className="hint">{avatarAddHint(list)}</span>'));
+});
+
+test("v3.13.1：空白の無い長い名前も行の途中で折って2行の「…」にし、右の列が狭いときはボタンの間と内側だけを詰めて1段に収める（ソースとビルドした CSS）", () => {
+  const flat = (css: string) => css.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\s+/g, "");
+  const rulesFor = (css: string, sel: string) =>
+    [...flat(css).matchAll(/([^{}]+)\{([^{}]*)\}/g)].filter((r) => r[1].split(",").includes(sel)).map((r) => r[2]).join(";");
+  for (const css of [read("../src/theme/base.css"), BUILT_CSS]) {
+    // 折れない1語は -webkit-line-clamp の「…」が付かず、枠の端で切れるだけになる。名前も説明も、語の途中で折る
+    // （設定画面の .settings の決まりにも同じ値があるが、カードの決まりとしても持つ）
+    assert.ok(rulesFor(css, ".avatar-card.skin-name").includes("overflow-wrap:anywhere"), rulesFor(css, ".avatar-card.skin-name"));
+    assert.ok(rulesFor(css, ".avatar-card.skin-meta.wrap").includes("overflow-wrap:anywhere"));
+    // 右の列（.avatar-card-body）をコンテナーにして、170px 未満のときだけボタンの間 4px・左右の内側 5px
+    assert.ok(rulesFor(css, ".avatar-card-body").includes("container-type:inline-size"));
+    const q = /@container\(([^)]*)\)\{([^@]*?\}[^@]*?\})\}/.exec(flat(css));
+    assert.ok(q, "the container query is kept");
+    assert.match(q![1], /max-width:169\.98px|width<(=)?169\.98px|width<170px/, q![1]);
+    assert.match(q![2], /\.avatar-card-body\.skin-actions\{gap:4px;?\}/);
+    assert.match(q![2], /\.avatar-card-body\.skin-actions\.btn\{padding:0(px)?5px;?\}/);
+    // ボタンの高さ（28px）と、広いときの間・内側は今までどおり
+    assert.ok(rulesFor(css, ".skin-actions.btn").includes("height:28px") && rulesFor(css, ".skin-actions.btn").includes("padding:09px"));
+    assert.ok(rulesFor(css, ".skin-actions").includes("gap:6px"));
+  }
+  // 詰めた形で「使用中」「変更」「削除」が1段に入る右の列の幅（字は本文の 14px で3字・2字・2字。ボタンは内側 5×2 と縁 1×2）。
+  // headless の Chromium で測ると、格子 244px（右の列 142px）から1段で、カードは 116px
+  assert.ok(14 * (3 + 2 + 2) + 3 * (5 * 2 + 1 * 2) + 4 * 2 <= 244 - 102);
+  // 詰めない形が入るのは右の列 170px から（ここが境目）。14px で数えた幅：3字・2字・2字＋内側 9×2・縁 1×2 を3つ＋間 6×2
+  assert.ok(14 * (3 + 2 + 2) + 3 * (9 * 2 + 1 * 2) + 6 * 2 <= 170);
+});
+
+test("v3.13.1：Dark の選んだ行の面はビルドで 48/255（#7c6cff30）になり、ビルドした CSS の値でも選んだ行の薄い文字が 4.5 以上", () => {
+  const D = readThemeColors(BUILT.dark).colors;
+  for (const t of [BUILT.dark, D]) {
+    const low = Math.min(...evaluate(t, {}).filter((r) => r.name === "--c-secondary／選んだ行").map((r) => r.ratio));
+    assert.ok(low >= 4.5, `${low}`);
+  }
+  const c = contrastColor(BUILT.dark["--c-selected"]);
+  assert.deepEqual(c.rgb, [124, 108, 255]);
+  assert.equal(Math.round(c.a * 255), 48, BUILT.dark["--c-selected"]);
+  assert.equal(D["--c-selected"], "rgba(124, 108, 255, 0.188)");
+  // 何も変えなければ警告なし（既定で届かない組み合わせは、飾りの区切り線だけになった）
+  assert.deepEqual(contrastWarningsOrError(D, {}), { rows: [], error: null });
+  // Light は変えていない
+  assert.equal(Math.round(contrastColor(BUILT.light["--c-selected"]).a * 255), Math.round(0.12 * 255));
 });

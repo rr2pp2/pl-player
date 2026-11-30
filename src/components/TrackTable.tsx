@@ -13,6 +13,7 @@
 // v3.7.0（デザインの見直し）：通常の行 60px・ジャケット 44px（useLayoutSize。CSS の --row-h・--row-art と同じ値）。選んだ行の左の線・
 // お気に入りとごみ箱の 32px の面（コンパクトでは 28px）・お気に入りのオンの星の黄色は base.css だけで描く（列・見出し・処理は変えない）。
 // v3.8.0：アーティストで並べ替えたまま、アーティストの見出しが無いときは、タイトルの見出しに矢印と説明を出す（src\layout\sortHead.ts）。
+// v3.13.1：アルバム・ジャンル・時間の見出しが無いとき（設定で切った・狭くて隠れた）も同じ。
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { useDraggable } from "@dnd-kit/core";
@@ -216,8 +217,15 @@ export function TrackTable(props: Props) {
 
   // v3.6.0：並びが決まっている一覧（年間まとめ）では、押せず、矢印も出さない（並べ替えの設定は一覧ごとに navigate で戻る）。
   // v3.8.0：アーティストで並べ替えたまま、アーティストの見出しが無いとき（通常の表示・コンパクトでアーティストの列を切ったとき）は、
-  // 並びはそのままで、タイトルの見出しに矢印を出し、吹き出しと読み上げで「アーティストで並べ替え中」と伝える（src\layout\sortHead.ts）
-  const mark = sortHead(sortState, { fixedOrder: !!props.fixedOrder, artistColumn: cols.artist });
+  // 並びはそのままで、タイトルの見出しに矢印を出し、吹き出しと読み上げで「アーティストで並べ替え中」と伝える（src\layout\sortHead.ts）。
+  // v3.13.1：アルバム・ジャンル・時間で並べ替えたまま、その列が無いとき（設定で切った・狭くてアルバム・ジャンルが隠れた）も同じ
+  const mark = sortHead(sortState, {
+    fixedOrder: !!props.fixedOrder,
+    artistColumn: cols.artist,
+    albumColumn: cols.album,
+    genreColumn: cols.genre,
+    durationColumn: cols.duration,
+  });
   const headBtn = (key: string, label: string, cls = "") => {
     const on = mark.at === key;
     const btn = (

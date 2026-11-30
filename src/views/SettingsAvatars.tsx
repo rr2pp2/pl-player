@@ -2,7 +2,10 @@
 // カードを押すか「使う」で切り替え・「変更」・「削除」・「＋ 立ち絵を追加…」・大きさ。3.8.1 までの「立ち絵を出す」のチェックは、一覧の「出さない」にまとめた。
 // 画像は Rust がファイルを選ぶ画面を出して確かめ、見本（data: URL）と印 token だけを返す（画面はパスを持たない）。
 // 名前は空でよい（Rust がファイル名から作る）・「変更」の小窓（差し替え・停止中を外す・名前）・カード全体を押せる。
-import { useEffect, useState } from "react";
+// v3.13.1：カードの名前は2行まで、名前と説明を合わせて3行まで（入らない分は「…」。切れたときだけ、カードに指を乗せると吹き出しで全部を出す）。
+// 長い名前の立ち絵・スキンがあっても、カードはふつうの高さ（116px）のまま。追加の欄の説明は 30 体いっぱいのときも、
+// 選んだ立ち絵がスキンを替えても残ることの文を出す（avatarAddHint）。
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { fileUrl } from "../ipc/events";
 import type { AvatarSummary, PickedImage } from "../ipc/types";
 import { errorText } from "../messages/ja";
@@ -21,6 +24,7 @@ import {
 } from "../stores/skin";
 import { useStore } from "../stores/store";
 import { confirmDialog, Modal } from "../components/Modal";
+import { Tip } from "../components/Tip";
 import { characterWindowNote, MIN_LIST_SIDE_PX, RAIL_MAX_PX, RAIL_MIN_PX, RAIL_WINDOW_RATIO, SCALE_MAX, SCALE_MIN } from "../skins/character";
 import { characterPaneWidth, useLayoutSize } from "../components/useLayoutSize";
 import { characterMinListOf, useCharacterPaneFor, useDetailLayout } from "../layout/useDetailLayout";
@@ -28,8 +32,11 @@ import { DETAIL } from "../layout/detailLayout";
 import {
   AVATAR_LEAD,
   AVATAR_NAME_MAX,
+  avatarAddHint,
   avatarCardLabel,
+  avatarCardTip,
   avatarNameOk,
+  avatarNoteLines,
   avatarPreviewText,
   avatarRows,
   canCreateAvatar,
@@ -342,6 +349,108 @@ function EditDialog(props: { avatar: AvatarSummary; onClose: () => void }) {
   );
 }
 
+/** 名前と説明の、今の行の数と切れているか（v3.13.1。画面に出したあとで測る） */
+interface CardFit {
+  nameLines: number;
+  nameCut: boolean;
+  noteCut: boolean;
+}
+
+/**
+ * 要素の文が、出している大きさに入りきらず切れているか。line-clamp で隠れた行（縦）と、折れずに枠の端ではみ出した分（横）の両方を数える
+ * （CSS で長い語も折るが、折れなかったときにも吹き出しを出すため）
+ */
+const cut = (el: HTMLElement | null) => !!el && (el.scrollHeight > el.clientHeight + 1 || el.scrollWidth > el.clientWidth + 1);
+
+/**
+ * 立ち絵のカード1枚（v3.12.0 の形。v3.13.1 で部品に分けた）。名前は2行まで、説明は名前と合わせて3行まで（avatarNoteLines）。
+ * 入らない分は「…」で切り、切れたときだけ、カードに指を乗せる（キーボードで移る）と吹き出しで全部を出す（avatarCardTip。
+ * 読み上げはカードの名前 avatarCardLabel に全部が入っているので、吹き出しの文は読ませない）
+ */
+function AvatarCard(props: { row: AvatarRow; on: boolean; skinStill: string | null; onEdit: (r: AvatarRow) => void; onDelete: (r: AvatarRow) => void }) {
+  const r = props.row;
+  const on = props.on;
+  const pickable = !r.broken;
+  const nameRef = useRef<HTMLSpanElement>(null);
+  const noteRef = useRef<HTMLDivElement>(null);
+  const [fit, setFit] = useState<CardFit>({ nameLines: 1, nameCut: false, noteCut: false });
+  // 名前の行の数で説明の行の数が決まり、説明の行の数を変えると説明の高さが変わるので、どちらの大きさが変わっても測り直す
+  // （名前の幅は説明に左右されないので、測り直しは1回で止まる）
+  useLayoutEffect(() => {
+    const measure = () => {
+      const n = nameRef.current;
+      if (!n) return;
+      const line = parseFloat(getComputedStyle(n).lineHeight) || 19;
+      const next: CardFit = { nameLines: Math.max(1, Math.round(n.clientHeight / line)), nameCut: cut(n), noteCut: cut(noteRef.current) };
+      setFit((f) => (f.nameLines === next.nameLines && f.nameCut === next.nameCut && f.noteCut === next.noteCut ? f : next));
+    };
+    measure();
+    const ro = new ResizeObserver(measure);
+    for (const el of [nameRef.current, noteRef.current]) if (el) ro.observe(el);
+    return () => ro.disconnect();
+  }, [r.name, r.note]);
+  const noteOneLine = avatarNoteLines(fit.nameLines) === 1;
+  return (
+    // カード全体を吹き出しで包む（文が無いときも同じ形で包む。Tip.tsx）。吹き出しはカードの下に出す
+    <Tip text={avatarCardTip(r, fit.nameCut, fit.noteCut)} place="below" describe={false} className="avatar-card-tip">
+      {/* カード全体を押すと、その立ち絵に切り替わる。中のボタン（使う・変更・削除）から来たクリック・キーは、
+          ボタン自身が処理するので切り替えない（cardClickSwitches・cardKeySwitches） */}
+      <div
+        className={"skin-card avatar-card" + (on ? " active" : "") + (r.broken ? " broken" : "") + (pickable ? " pickable" : "") + (noteOneLine ? " note-one-line" : "")}
+        role="button"
+        tabIndex={pickable ? 0 : -1}
+        aria-pressed={on}
+        aria-disabled={!pickable}
+        aria-label={avatarCardLabel(r, on)}
+        onClick={(e) => {
+          if (cardClickSwitches(r, on, !!(e.target as HTMLElement).closest("button"))) void chooseAvatar(r.choice);
+        }}
+        onKeyDown={(e) => {
+          if (cardKeySwitches(e.key, r, on, e.target === e.currentTarget)) {
+            e.preventDefault();
+            void chooseAvatar(r.choice);
+          }
+        }}
+      >
+        <RowPreview row={r} skinStill={props.skinStill} />
+        <div className="avatar-card-body">
+          {/* 取り込んだスキンの立ち絵には「スキン」の印を、名前と同じ行に付ける（v3.12.1。絵の枠 96px の高さに収めるため。
+              v3.13.1 から、名前が2行でも印は名前の横のまま）。印は「スキン」の一覧の札（.skin-tag）と同じ形と色（文字で伝え、色だけに頼らない） */}
+          <div className="avatar-card-head">
+            <span className="skin-name" ref={nameRef}>{r.name}</span>
+            {r.badge ? <span className="skin-tag">{r.badge}</span> : null}
+          </div>
+          {/* 説明は折り返す。v3.13.1 から、名前と合わせて3行まで（名前が2行なら1行）。決まった文の説明は、名前が1行なら切れない
+              （「スキンの立ち絵」の「（いまは無し）」など、文の終わりに意味がある）。説明が空（読めない立ち絵）なら出さない */}
+          {r.note ? <div className="skin-meta wrap" ref={noteRef}>{r.note}</div> : null}
+          {r.broken ? <div className="error-text">読めません：{errorText[r.broken] ?? r.broken}</div> : null}
+          <div className="skin-actions">
+            {r.broken ? null : on ? (
+              <button className="btn primary" disabled>
+                使用中
+              </button>
+            ) : (
+              <button className="btn" onClick={() => void chooseAvatar(r.choice)}>
+                使う
+              </button>
+            )}
+            {r.kind === "avatar" && !r.broken ? (
+              <button className="btn" onClick={() => props.onEdit(r)}>
+                変更
+              </button>
+            ) : null}
+            {r.kind === "avatar" ? (
+              <button className="btn danger" onClick={() => props.onDelete(r)}>
+                削除
+              </button>
+            ) : null}
+          </div>
+        </div>
+      </div>
+    </Tip>
+  );
+}
+
 export function AvatarsField() {
   const st = useStore(skinState);
   const list = useStore(avatarList);
@@ -379,69 +488,12 @@ export function AvatarsField() {
       <p className="hint-text">{AVATAR_LEAD}</p>
       {st?.safeMode ? <div className="skin-callout warn">既定の見た目で動いている間（セーフモード）は、立ち絵を出しません。選んでおくことはできます。</div> : null}
       {/* v3.12.0：カードは左に絵・右に名前・説明・印・ボタン（.avatar-grid・.avatar-card。上の「スキン」の一覧のカードは今のまま）。
-          v3.12.1：カードは全部同じ高さ（絵の枠 96px が基準。収まらないカードがあれば、いちばん高いカードに全部をそろえる）、ボタンは下の端 */}
+          v3.12.1：カードは全部同じ高さ（絵の枠 96px が基準。収まらないカードがあれば、いちばん高いカードに全部をそろえる）、ボタンは下の端。
+          v3.13.1：名前と説明の行の数を決めて（AvatarCard）、長い名前でもふつうの高さに収める */}
       <div className="skin-grid avatar-grid" role="group" aria-label="使う立ち絵（カードを押すと切り替わります）">
-        {rows.map((r) => {
-          const on = r.choice === choice;
-          const pickable = !r.broken;
-          return (
-            // カード全体を押すと、その立ち絵に切り替わる。中のボタン（使う・変更・削除）から来たクリック・キーは、
-            // ボタン自身が処理するので切り替えない（cardClickSwitches・cardKeySwitches）
-            <div
-              key={r.choice}
-              className={"skin-card avatar-card" + (on ? " active" : "") + (r.broken ? " broken" : "") + (pickable ? " pickable" : "")}
-              role="button"
-              tabIndex={pickable ? 0 : -1}
-              aria-pressed={on}
-              aria-disabled={!pickable}
-              aria-label={avatarCardLabel(r, on)}
-              onClick={(e) => {
-                if (cardClickSwitches(r, on, !!(e.target as HTMLElement).closest("button"))) void chooseAvatar(r.choice);
-              }}
-              onKeyDown={(e) => {
-                if (cardKeySwitches(e.key, r, on, e.target === e.currentTarget)) {
-                  e.preventDefault();
-                  void chooseAvatar(r.choice);
-                }
-              }}
-            >
-              <RowPreview row={r} skinStill={skinStill} />
-              <div className="avatar-card-body">
-                {/* 取り込んだスキンの立ち絵には「スキン」の印を、名前と同じ行に付ける（v3.12.1。絵の枠 96px の高さに収めるため）。
-                    印は「スキン」の一覧の札（.skin-tag）と同じ形と色（文字で伝え、色だけに頼らない） */}
-                <div className="avatar-card-head">
-                  <span className="skin-name">{r.name}</span>
-                  {r.badge ? <span className="skin-tag">{r.badge}</span> : null}
-                </div>
-                {/* 説明はどのカードも切らずに折り返す（「スキンの立ち絵」の「（いまは無し）」など、文の終わりに意味がある）。
-                    説明が空（読めない立ち絵）なら出さない（名前と理由の間に空の行を作らない） */}
-                {r.note ? <div className="skin-meta wrap">{r.note}</div> : null}
-                {r.broken ? <div className="error-text">読めません：{errorText[r.broken] ?? r.broken}</div> : null}
-                <div className="skin-actions">
-                  {r.broken ? null : on ? (
-                    <button className="btn primary" disabled>
-                      使用中
-                    </button>
-                  ) : (
-                    <button className="btn" onClick={() => void chooseAvatar(r.choice)}>
-                      使う
-                    </button>
-                  )}
-                  {r.kind === "avatar" && !r.broken ? (
-                    <button className="btn" onClick={() => edit(r)}>
-                      変更
-                    </button>
-                  ) : null}
-                  {r.kind === "avatar" ? (
-                    <button className="btn danger" onClick={() => void del(r)}>
-                      削除
-                    </button>
-                  ) : null}
-                </div>
-              </div>
-            </div>
-          );
-        })}
+        {rows.map((r) => (
+          <AvatarCard key={r.choice} row={r} on={r.choice === choice} skinStill={skinStill} onEdit={edit} onDelete={(x) => void del(x)} />
+        ))}
       </div>
       <div className="field">
         <span className="flabel">立ち絵を足す</span>
@@ -455,11 +507,8 @@ export function AvatarsField() {
             </span>
           ) : null}
         </span>
-        <span className="hint">
-          {canCreate || !list
-            ? "画像を選ぶだけで追加できます（zip は要りません）。追加しただけでは出しません（一覧のカードか「使う」で出します）。スキンを替えても、選んだ立ち絵はそのままです。"
-            : `登録できるのは ${list.max} 体までです。使わない立ち絵を削除してから追加してください。`}
-        </span>
+        {/* v3.13.1：30 体いっぱいのときも、いっぱいの知らせのあとに、選んだ立ち絵がスキンを替えても残ることの文を出す（avatarAddHint） */}
+        <span className="hint">{avatarAddHint(list)}</span>
       </div>
       <div className="field">
         <span className="flabel">立ち絵の大きさ</span>

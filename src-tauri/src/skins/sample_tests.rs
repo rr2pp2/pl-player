@@ -609,6 +609,42 @@ fn sample_skin_imports() {
     assert_eq!(fs::read(samples_root().join("kujira").join("stopped.png")).unwrap(), KUJIRA_STOPPED);
 }
 
+/// v3.13.1：見本スキンのアイコン（ボタン・ウィンドウ・トレイ）は、絵と縁が画像の端に触れない。
+/// いちばん外の1列（上下左右の端）の透明度はどれも 8 以下（縁の外側の薄いぼかしだけ。docs\着せ替え_仕様.md 6章「大きさ」の、
+/// 縁の太さ＋1px の透明な余白）。96px のボタンのアイコンは、外から2列目も 128 未満（縁の外側の 1px は薄くする決まり）。
+/// 3.13.0 のペンギンの「ごみ箱・削除」（Dark 用）は、上の端の列が 28・2列目が 237 で、縁が画像の端に触れていた。全数を数で当てる
+#[test]
+fn sample_icons_keep_a_transparent_margin() {
+    let mut checked = 0;
+    for (dir, ..) in SAMPLE_SKINS {
+        for (name, rel) in sample_skin_files(dir, &[]) {
+            if !name.ends_with(".png") || name.starts_with("character/") {
+                continue;
+            }
+            let img = image::open(samples_root().join(rel.replace('/', std::path::MAIN_SEPARATOR_STR))).unwrap().to_rgba8();
+            let (w, h) = img.dimensions();
+            let ring = |k: u32| -> u8 {
+                let mut m = 0u8;
+                for x in 0..w {
+                    m = m.max(img.get_pixel(x, k)[3]).max(img.get_pixel(x, h - 1 - k)[3]);
+                }
+                for y in 0..h {
+                    m = m.max(img.get_pixel(k, y)[3]).max(img.get_pixel(w - 1 - k, y)[3]);
+                }
+                m
+            };
+            assert!(ring(0) <= 8, "{rel}: the outermost ring has alpha {}", ring(0));
+            if name.starts_with("icons/") {
+                assert_eq!((w, h), (96, 96), "{rel}");
+                assert!(ring(1) < 128, "{rel}: the second ring has alpha {}", ring(1));
+            }
+            checked += 1;
+        }
+    }
+    // ボタンのアイコン 84 枚とウィンドウ・トレイ 2 枚ずつ、2つの見本で 172 枚
+    assert_eq!(checked, 2 * (84 + 2));
+}
+
 /// 配布の zip に入れたスキンの見本（npm run release が作ったもの）を、今のアプリの確かめに通す。どちらの zip でもよい（id で見分ける）。
 /// 走らせ方：`PL_SAMPLE_SKIN_ZIP=<release\PL-Player-<版>\見本\くもくじら.zip か ペンギン.zip> cargo test --lib skins::sample::tests::release_sample_skin_imports -- --ignored`
 #[test]

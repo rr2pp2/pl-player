@@ -118,6 +118,52 @@ export function canCreateAvatar(list: AvatarList | null): boolean {
   return list.avatars.length < list.max;
 }
 
+/** 選んだ立ち絵がスキンを替えても残ること（「立ち絵を足す」の説明の終わり。画面に1回だけ出す） */
+export const AVATAR_KEEPS_ON_SKIN_CHANGE = "スキンを替えても、選んだ立ち絵はそのままです。";
+
+/**
+ * 「立ち絵を足す」の説明（v3.13.1 で関数にした）。追加できるときは追加のしかた、30 体いっぱいのときはその知らせ。
+ * どちらのときも、終わりに `AVATAR_KEEPS_ON_SKIN_CHANGE` を付ける（3.13.0 までは、いっぱいのときにこの文が消えていた。
+ * 選んだ立ち絵の扱いは追加できるかどうかに関係しないため）
+ */
+export function avatarAddHint(list: AvatarList | null): string {
+  const head =
+    canCreateAvatar(list) || !list
+      ? "画像を選ぶだけで追加できます（zip は要りません）。追加しただけでは出しません（一覧のカードか「使う」で出します）。"
+      : `登録できるのは ${list.max} 体までです。使わない立ち絵を削除してから追加してください。`;
+  return head + AVATAR_KEEPS_ON_SKIN_CHANGE;
+}
+
+/**
+ * v3.13.1：カードの名前と説明に使える行の数。カードの高さ（絵の枠 96px ＋ 内側と縁の 116px）に、ボタンの行と一緒に収まる数。
+ * 名前は2行まで、名前と説明を合わせて3行まで（名前が2行なら説明は1行、名前が1行なら説明は2行）。入らない分は「…」で切り、
+ * カードに指を乗せる（キーボードで移る）と吹き出しで全部を出す（`avatarCardTip`）。
+ * 決まった文の説明（「当てているスキンに立ち絵があれば出します（いまは無し）」など）は、名前が1行なら2行に収まるので切れない
+ * （格子の幅が 250px 以上のとき。名前が2行のカードでは説明は1行になり、入らなければ切れる。吹き出しで全部を出す）。
+ * 116px に収まるのも格子の幅が 244px 以上のとき（それより狭いと「使用中」「変更」「削除」のボタンが2段になる。170px 未満の右の列では
+ * ボタンの間と内側を詰めて1段に収める。base.css）。設定画面の格子は、いちばん狭くても約 314px（詳細の表示の曲一覧の側 360px から
+ * 設定の左右の内側 36px とスクロールバー 10px を引いた幅）なので、ふだんはどちらにも当たらない。どれも既定の文字の大きさでの値
+ */
+export const AVATAR_NAME_LINES = 2;
+export const AVATAR_TEXT_LINES = 3;
+
+/** 名前が `nameLines` 行のとき、説明に使える行の数（1 か 2） */
+export function avatarNoteLines(nameLines: number): number {
+  const n = Math.min(Math.max(1, Math.round(nameLines) || 1), AVATAR_NAME_LINES);
+  return AVATAR_TEXT_LINES - n;
+}
+
+/**
+ * v3.13.1：カードの吹き出しの文。名前が切れていれば名前の全部、説明だけが切れていれば説明の全部（説明に入っているスキンの名前を読むため）。
+ * どちらも切れていなければ null（吹き出しを出さない。見えている文と同じ文を重ねて出さない）。読めない立ち絵は出さない
+ */
+export function avatarCardTip(row: Pick<AvatarRow, "name" | "note" | "broken">, nameCut: boolean, noteCut: boolean): string | null {
+  if (row.broken) return null;
+  if (nameCut) return row.name;
+  if (noteCut && row.note) return row.note;
+  return null;
+}
+
 /** 名前の入力の手前の確かめ（前後の空白を外して 1〜40 文字。文字の決まりは Rust が確かめて、断るときは理由を返す） */
 export function avatarNameReady(name: string): boolean {
   const n = [...name.trim()].length;

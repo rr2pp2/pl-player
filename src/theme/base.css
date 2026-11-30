@@ -2144,7 +2144,7 @@ img.skin-icon {
   white-space: nowrap;
 }
 /* v3.12.0：「立ち絵」の欄のカードの説明（スキンの名前・「（いまは無し）」など、文の終わりに意味がある）。省略記号で切らずに折り返す
-   （切れ目は下の v3.11.1 の決まり） */
+   （切れ目は下の v3.11.1 の決まり）。v3.13.1 から、名前と合わせて3行に入らない分だけは切る（下の .avatar-card .skin-meta.wrap） */
 .skin-meta.wrap {
   white-space: normal;
   overflow: visible;
@@ -2157,8 +2157,17 @@ img.skin-icon {
 .avatar-grid {
   grid-template-columns: repeat(auto-fill, minmax(min(100%, 280px), 1fr));
   /* v3.12.1：カードは全部同じ高さ。行は全部 1fr（いちばん高いカードの高さ）で、ふつうは絵の枠 96px＋内側と縁の 116px に収まる。
-     収まらないカード（長い名前・読めない立ち絵の理由）があるときだけ、全部をその高さにそろえる。ボタンは下の端（.skin-actions の margin-top: auto） */
+     収まらないカード（読めない立ち絵の理由）があるときだけ、全部をその高さにそろえる。ボタンは下の端（.skin-actions の margin-top: auto）。
+     v3.13.1：長い名前は2行まで・名前と説明を合わせて3行までで切るので、長い名前のカードも 116px に収まる（下の .avatar-card .skin-name） */
   grid-auto-rows: 1fr;
+}
+/* v3.13.1：カードは吹き出し（Tip）の包み（.tip-anchor）の中。包みを格子の1枠にして、カードを枠いっぱいに広げる（高さもそろう） */
+.avatar-grid > .avatar-card-tip {
+  display: flex;
+  min-width: 0;
+}
+.avatar-card-tip > .skin-card.avatar-card {
+  flex: 1;
 }
 .skin-card.avatar-card {
   flex-direction: row;
@@ -2178,23 +2187,47 @@ img.skin-icon {
   flex-direction: column;
   gap: 4px;
 }
-/* v3.12.1：名前と「スキン」の印を同じ行に（入らなければ印を次の行へ） */
+/* v3.12.1：名前と「スキン」の印を同じ行に。v3.13.1：名前が2行になっても、印は次の行へ送らず名前の横に置く
+   （印の行が増えると 116px に収まらないため）。印は名前の1行目にそろえる（baseline） */
 .avatar-card-head {
   display: flex;
-  flex-wrap: wrap;
-  align-items: center;
+  flex-wrap: nowrap;
+  align-items: baseline;
   gap: 2px 6px;
   min-width: 0;
 }
 .avatar-card-head .skin-name {
   min-width: 0;
 }
-/* 名前も切らずに折り返す（登録した立ち絵の名前は 40 文字まで。省略記号にすると同じ頭の名前を見分けられない） */
+.avatar-card-head .skin-tag {
+  flex: none;
+}
+/* 名前は折り返して2行まで（v3.13.1。登録した立ち絵は 40 文字・スキンは 48 文字まで）。入らない分は「…」で切り、
+   カードに指を乗せると吹き出しで全部を出す（SettingsAvatars.tsx の AvatarCard）。3.13.0 までは切らずに全部を出していて、
+   長い名前が1つあると全部のカードが高くなっていた。
+   空白の無い長い名前（半角英数 40 文字など）も行の途中で折る（overflow-wrap: anywhere）。折れない1語は -webkit-line-clamp の「…」が
+   付かず、枠の端で切れるだけになるため（設定画面の .settings の決まりにも同じ値があるが、ここでも持つ） */
 .avatar-card .skin-name {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
   white-space: normal;
-  overflow: visible;
   text-overflow: clip;
+  overflow-wrap: anywhere;
   line-height: 1.35;
+}
+/* v3.13.1：説明は名前と合わせて3行まで（名前が1行なら2行、2行なら1行。.note-one-line は AvatarCard が付ける）。入らない分は「…」。
+   説明にもスキンの名前が入るので、空白の無い長い名前は行の途中で折る（名前と同じ） */
+.avatar-card .skin-meta.wrap {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+.avatar-card.note-one-line .skin-meta.wrap {
+  -webkit-line-clamp: 1;
 }
 .skin-tags {
   display: flex;
@@ -2219,6 +2252,20 @@ img.skin-icon {
 .skin-actions .btn {
   height: 28px;
   padding: 0 9px;
+}
+/* v3.13.1：「立ち絵」の欄のカードの右の列が狭いとき（170px 未満。格子が約 270px より狭く、カードが1列のとき）は、ボタンの間と
+   左右の内側だけを詰めて、「使用中」「変更」「削除」を1段に収める（2段になると全部のカードが高くなる）。文字とボタンの高さ（28px）は
+   変えない。右の列はボタンの数ではなくカードの幅で決まるので、右の列（.avatar-card-body）の幅で決める（コンテナークエリ） */
+.avatar-card-body {
+  container-type: inline-size;
+}
+@container (max-width: 169.98px) {
+  .avatar-card-body .skin-actions {
+    gap: 4px;
+  }
+  .avatar-card-body .skin-actions .btn {
+    padding: 0 5px;
+  }
 }
 .skin-callout {
   margin: 8px 0;

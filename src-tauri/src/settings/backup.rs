@@ -218,7 +218,16 @@ pub fn import(db: &Db, src: &Path, bg_dir: &Path) -> AppResult<(AppSettings, Bac
 }
 
 /// 読み込み（v3.8.0：出力先の設定も返す）
+///
+/// v3.13.1：断るときの知らせ（エラーの `detail`）は、返す前に着せ替えの取り込みと同じ網（`skins::manifest::guard`）に通す。
+/// zip の中の名前（`zip::read` が `shown_name` を通して入れる）・JSON の読み違いの文（zip の中の値が入ることがある）・選んだ zip の
+/// ファイルのパスを含めて、見えない文字・制御文字は `[U+XXXX]` にし、512 文字で切る（docs\着せ替え_仕様.md 3章）。
+/// 3.13.0 までは、zip の中の名前や値がそのまま画面の知らせに出ていた
 pub fn import_full(db: &Db, src: &Path, bg_dir: &Path) -> AppResult<Imported> {
+    crate::skins::manifest::guard(import_full_inner(db, src, bg_dir))
+}
+
+fn import_full_inner(db: &Db, src: &Path, bg_dir: &Path) -> AppResult<Imported> {
     let mut f = fs::File::open(src).map_err(|e| AppError::from_io(&e, src))?;
     let entries = zip::read(&mut f, &wanted)
         .map_err(|e| AppError::new(ErrorKind::UnsupportedFormat, format!("{}: {e}", src.display())))?;
@@ -465,6 +474,41 @@ mod tests {
         assert!(entries.iter().all(|e| !e.name.starts_with("background/")));
         let settings = entries.iter().find(|e| e.name == "settings.json").unwrap();
         assert!(!String::from_utf8_lossy(&settings.data).contains("Cargo.toml"));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// v3.13.1：断るときの知らせ（detail）は、着せ替えの取り込みと同じ見え方。zip の中の名前・JSON の読み違いの文に入る
+    /// zip の中の値に見えない文字があっても `[U+XXXX]` で出し、全体は 512 文字まで。何も変えない（3.13.0 までは、そのまま出ていた）
+    #[test]
+    fn rejected_zip_detail_is_shown_like_skins() {
+        use crate::skins::manifest::DETAIL_MAX_CHARS;
+        let tmp = tmp_dir("shown");
+        let raw = |e: &AppError| e.detail.contains('\u{202E}') || e.detail.contains('\u{0007}') || e.detail.contains('\u{2028}');
+        // zip の中の名前（同じ名前が2つ。取り出す名前なので、中身を読む前に断る）
+        let long = format!("background/\u{202E}gnp.exe\u{0007}{}", "x".repeat(20_000));
+        let z = make_zip(&tmp, "names.zip", &[manifest(), zip::Entry { name: long.clone(), data: vec![1] }, zip::Entry { name: long.clone(), data: vec![2] }]);
+        let db = Db::open_memory("backup_shown_names").unwrap();
+        let e = import(&db, &z, &tmp.join("bgs")).err().unwrap();
+        assert_eq!(e.kind, ErrorKind::UnsupportedFormat);
+        assert!(!raw(&e), "raw characters leaked");
+        assert!(e.detail.contains("duplicate entry") && e.detail.contains("[U+202E]") && e.detail.contains("[U+0007]"), "{}", e.detail.chars().take(200).collect::<String>());
+        assert!(e.detail.chars().count() <= DETAIL_MAX_CHARS + 1, "{} chars", e.detail.chars().count());
+        // 選んだ zip のファイルの場所は、今までどおり知らせに入る（ふつうの文字は変えない）
+        assert!(e.detail.starts_with(&z.display().to_string()), "{}", e.detail.chars().take(200).collect::<String>());
+        // JSON の読み違いの文に入る zip の中の値（manifest.json の formatVersion に文字）
+        let z = make_zip(
+            &tmp,
+            "value.zip",
+            &[zip::Entry { name: "manifest.json".into(), data: "{\"app\":\"PL Player\",\"formatVersion\":\"\u{202E}\u{2028}abc\",\"exportedAt\":0}".as_bytes().to_vec() }],
+        );
+        let e = import(&db, &z, &tmp.join("bgs")).err().unwrap();
+        assert_eq!(e.kind, ErrorKind::UnsupportedFormat);
+        assert!(e.detail.starts_with("manifest.json is broken: "), "{}", e.detail);
+        // JSON の部品は文字の値を `\u{202e}` の形で書くので、網を通しても同じ文字のまま（生の文字は出ない）
+        assert!(!raw(&e) && e.detail.contains("\\u{202e}\\u{2028}abc"), "{}", e.detail);
+        // 読めた zip は今までどおり（網を通しても変わらない）
+        let z = make_zip(&tmp, "ok.zip", &[manifest(), zip::Entry { name: "settings.json".into(), data: b"{}".to_vec() }]);
+        assert!(import(&db, &z, &tmp.join("bgs")).is_ok());
         let _ = fs::remove_dir_all(&tmp);
     }
 

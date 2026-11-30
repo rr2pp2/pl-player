@@ -1,6 +1,7 @@
 // Light テーマの色が、文字と背景の濃さの差（WCAG のコントラスト比）の基準を満たすかを確かめる（v3.1.2）。
 // v3.7.0：Dark のアクセント・アクセントの上の文字・危険の色を変え、操作部の輪郭（--c-outline）とお気に入りの星（--c-favorite）を両方のテーマに足した。
 // v3.8.0：メーターの帯（緑 --c-ok・黄 --c-favorite・赤 --c-danger。新しい色の変数は足さない）を、ミキサー（パネル）とプルダウン（メニュー）の面で足した。
+// v3.13.1：Dark の選んだ行の面（--c-selected）を 0.22 → 0.188 にし、選んだ行の薄い文字を 4.5:1 に届かせた（docs\テーマの色の根拠.md 12章）。
 // 走らせ方（プロジェクトのフォルダで。依存は要らない）：
 //   node --test scripts/theme-contrast.test.mts
 import { test } from "node:test";
@@ -50,7 +51,7 @@ test("変数の名前は Dark と同じ（足し引きしていない）", () =>
   assert.deepEqual(names(light), names(dark));
 });
 
-test("Dark（v3.7.0）：アクセント #b3aaff・アクセントの上の文字 #08080c・危険 #ff8591。輪郭とお気に入りの星を足した。v3.11.1 で指を乗せた面と入力欄の面を 0.067 に。ほかは 3.1.1 の値のまま", () => {
+test("Dark（v3.7.0）：アクセント #b3aaff・アクセントの上の文字 #08080c・危険 #ff8591。輪郭とお気に入りの星を足した。v3.11.1 で指を乗せた面と入力欄の面を 0.067 に、v3.13.1 で選んだ行の面を 0.188 に。ほかは 3.1.1 の値のまま", () => {
   assert.deepEqual(readTheme(dark), {
     "--c-bg": "#08080c",
     "--c-panel-rgb": "15, 15, 22",
@@ -60,7 +61,7 @@ test("Dark（v3.7.0）：アクセント #b3aaff・アクセントの上の文�
     "--c-accent": "#b3aaff",
     "--c-accent-contrast": "#08080c",
     "--c-hover": "rgba(255, 255, 255, 0.067)", // v3.11.1：0.07 → 0.067（ビルドで 1/255 に丸まっても 4.5 に届くように）
-    "--c-selected": "rgba(124, 108, 255, 0.22)",
+    "--c-selected": "rgba(124, 108, 255, 0.188)", // v3.13.1：0.22 → 0.188（選んだ行の薄い文字を 4.5 に届かせる。ビルドで 48/255）
     "--c-border": "rgba(255, 255, 255, 0.09)",
     "--c-outline": "rgba(255, 255, 255, 0.44)",
     "--c-input": "rgba(255, 255, 255, 0.067)", // v3.11.1：0.07 → 0.067（ビルドで 1/255 に丸まっても 4.5 に届くように）
@@ -83,12 +84,11 @@ test("Light（v3.7.0）：足したのは輪郭とお気に入りの星だけ。
   assert.equal(minUiOpacity(light, 0.3), 0.74);
 });
 
-test("Dark（v3.7.0）：既定の設定で、届かないのは飾りの区切り線（--c-border）と、3.6.0 から変えていない補助文字／選んだ行（白い背景画像）だけ", () => {
+test("Dark（v3.13.1）：既定の設定で、届かないのは飾りの区切り線（--c-border）だけ（3.6.0 からの補助文字／選んだ行は v3.13.1 で届いた）", () => {
   const fails = evaluate(dark, DEFAULT_DIM, DEFAULT_UI)
     .filter((r) => !(r.ratio >= r.min))
     .map((r) => `${r.scene} ${r.name}`);
   assert.deepEqual(fails.sort(), [
-    "明るい背景画像（白） --c-secondary／選んだ行",
     "明るい背景画像（白） 線 --c-border／パネル",
     "明るい背景画像（白） 線 --c-border／入力欄の中",
     "暗い背景画像（黒） 線 --c-border／パネル",
@@ -96,6 +96,34 @@ test("Dark（v3.7.0）：既定の設定で、届かないのは飾りの区切�
     "背景画像なし 線 --c-border／パネル",
     "背景画像なし 線 --c-border／入力欄の中",
   ].sort());
+});
+
+test("v3.13.1：Dark の選んだ行の面を 0.22 → 0.188 にした。補助文字／選んだ行が 4.40 → 4.5 以上になり、ほかの組み合わせはどれも下がらない。Light は変えていない", () => {
+  const low = (t: Record<string, string>) => {
+    const o: Record<string, number> = {};
+    for (const r of [0, 1, 2].flatMap((i) => {
+      const s = { name: "", image: [null, [255, 255, 255], [0, 0, 0]][i] as any, dim: i === 0 ? 0 : DEFAULT_DIM, ui: DEFAULT_UI };
+      return checks(t, s).map((c) => ({ name: c.name, ratio: ratio(c.fg, c.bg) }));
+    })) o[r.name] = Math.min(o[r.name] ?? Infinity, r.ratio);
+    return o;
+  };
+  const now = readTheme(dark);
+  const before = low({ ...now, "--c-selected": "rgba(124, 108, 255, 0.22)" });
+  const after = low(now);
+  // 3.13.0 までは 4.40（4.5 に届かなかった。変えた理由）
+  assert.ok(before["--c-secondary／選んだ行"] < 4.5, String(before["--c-secondary／選んだ行"]));
+  assert.ok(after["--c-secondary／選んだ行"] >= 4.5, String(after["--c-secondary／選んだ行"]));
+  // ほかの組み合わせは下がらない（面を薄くして下の色が暗くなるので、明るい文字・星との差は広がる）
+  for (const k of Object.keys(before)) assert.ok(after[k] >= before[k] - 1e-9, `${k} ${before[k]} -> ${after[k]}`);
+  // ビルドで濃さが 1/255 刻みに丸まっても（0.188 は 48/255）、画面がそれを読んだ値（小数3桁の 0.188）でも 4.5 に届く
+  for (const a of [48 / 255, 0.188]) {
+    const r = low({ ...now, "--c-selected": `rgba(124, 108, 255, ${a})` });
+    assert.ok(r["--c-secondary／選んだ行"] >= 4.5, `${a} ${r["--c-secondary／選んだ行"]}`);
+  }
+  assert.equal(Math.round(0.188 * 255), 48);
+  assert.equal((48 / 255).toFixed(3), "0.188");
+  // Light の選んだ行の面は変えていない
+  assert.equal(readTheme(light)["--c-selected"], "rgba(66, 50, 194, 0.12)");
 });
 
 test("v3.7.0 で足した決まり：アクセントの文字 4.5・危険 4.5・アクセントの上の文字 4.5・操作部の輪郭 3・お気に入りの星 3 を、両方のテーマの3つの場面で満たす", () => {

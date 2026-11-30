@@ -387,13 +387,13 @@ test("並べ替えの矢印（v3.8.0）：アーティストで並べ替えた�
       assert.deepEqual(sortHead({ by, desc: true }, { fixedOrder: true, artistColumn }), { at: null, desc: false, hint: null }, by);
     }
   }
-  // 代わりに出す見出しはタイトルだけ
-  assert.deepEqual({ ...SORT_STAND_IN }, { artist: "title" });
+  // 代わりに出す見出しはタイトルだけ（v3.13.1 でアルバム・ジャンル・時間も足した。下のテスト）
+  assert.deepEqual({ ...SORT_STAND_IN }, { artist: "title", album: "title", genre: "title", duration: "title" });
   assert.deepEqual([...SORT_STAND_IN_HEADS], ["title"]);
 
   // 画面（TrackTable）：sortHead の結果で矢印と色（sorted）を出し、アーティストの見出しがあるかは cols.artist（コンパクト かつ 設定がオン）で渡す
   const tt = read("src/components/TrackTable.tsx");
-  assert.match(tt, /const mark = sortHead\(sortState, \{ fixedOrder: !!props\.fixedOrder, artistColumn: cols\.artist \}\);/);
+  assert.match(tt, /const mark = sortHead\(sortState, \{\s*fixedOrder: !!props\.fixedOrder,\s*artistColumn: cols\.artist,/);
   assert.match(tt, /const on = mark\.at === key;/);
   assert.match(tt, /className=\{cls \+ \(on \? " sorted" : ""\)\}/);
   assert.match(tt, /\{on \? \(mark\.desc \? " ↓" : " ↑"\) : ""\}/);
@@ -404,6 +404,44 @@ test("並べ替えの矢印（v3.8.0）：アーティストで並べ替えた�
   assert.match(tt, /return SORT_STAND_IN_HEADS\.includes\(key\) \? <Tip text=\{on \? mark\.hint : null\} place="below">\{btn\}<\/Tip> : btn;/);
   // 見出しの並びは今までどおり（タイトルの見出しはいつも headBtn("title", …)）
   assert.match(tt, /\{cols\.artistLine \? headBtn\("title", "タイトル \/ アーティスト"\) : headBtn\("title", "タイトル"\)\}/);
+});
+
+test("並べ替えの矢印（v3.13.1）：アルバム・ジャンル・時間で並べ替えたまま、その列が無いとき（設定で切った・狭くて隠れた）も、タイトルの見出しへ矢印と説明を出す", () => {
+  const all = { artistColumn: true, albumColumn: true, genreColumn: true, durationColumn: true };
+  const label: Record<string, string> = { album: "アルバム", genre: "ジャンル", duration: "時間" };
+  for (const by of ["album", "genre", "duration"]) {
+    const off = { ...all, [`${by}Column`]: false };
+    for (const desc of [false, true]) {
+      const st = { by, desc };
+      // 列があれば、今までどおりその見出しに（説明は無い）
+      assert.deepEqual(sortHead(st, all), { at: by, desc, hint: null }, by);
+      // 列が無ければ、並びは変えずにタイトルの見出しへ。説明はその鍵の名前（見出しの文字と同じ）
+      const m = sortHead(st, off);
+      assert.deepEqual(m, { at: "title", desc, hint: sortStandInHint(desc, by) }, by);
+      assert.equal(m.hint, `${label[by]}で並べ替え中${desc ? "（逆順）" : ""}。押すとタイトルで並べ替えます。`);
+      assert.deepEqual(st, { by, desc });
+      // ほかの列の有無には左右されない
+      assert.deepEqual(sortHead(st, { ...off, artistColumn: false }), m, by);
+      // 年間まとめは、列が無くても出さない
+      assert.deepEqual(sortHead(st, { ...off, fixedOrder: true }), { at: null, desc: false, hint: null }, by);
+    }
+  }
+  // アーティストの文は v3.8.0 と同じ（鍵を書かない呼び方も同じ文）
+  assert.equal(sortStandInHint(false), sortStandInHint(false, "artist"));
+  assert.equal(sortStandInHint(true, "artist"), "アーティストで並べ替え中（逆順）。押すとタイトルで並べ替えます。");
+  // 列の有無を書かない呼び方（3.13.0 まで）は、アルバム・ジャンル・時間を出ているとみなす（結果は変わらない）
+  for (const by of ["album", "genre", "duration"]) assert.deepEqual(sortHead({ by, desc: false }, { artistColumn: false }), { at: by, desc: false, hint: null });
+  // タイトルの並べ替え・知らない鍵は、代わりの見出しへ出さない
+  assert.deepEqual(sortHead({ by: "title", desc: false }, { artistColumn: false, albumColumn: false, genreColumn: false, durationColumn: false }), { at: "title", desc: false, hint: null });
+  assert.deepEqual(sortHead({ by: "toString", desc: false }, { artistColumn: false }), { at: "toString", desc: false, hint: null });
+  // 画面（TrackTable）：曲一覧の列（cols）の有無をそのまま渡す。アルバム・ジャンルは設定と幅の両方で決まる（cfg と size.hideAlbum・hideGenre）
+  const tt = read("src/components/TrackTable.tsx");
+  assert.match(tt, /artistColumn: cols\.artist,\s*albumColumn: cols\.album,\s*genreColumn: cols\.genre,\s*durationColumn: cols\.duration,\s*\}\);/);
+  assert.match(tt, /album: cfg\.album !== false && !size\.hideAlbum,/);
+  assert.match(tt, /genre: cfg\.genre !== false && !size\.hideGenre,/);
+  assert.match(tt, /duration: cfg\.duration !== false,/);
+  // 列があるときの見出しは今までどおり、その鍵の見出し
+  for (const [k, l] of [["album", "アルバム"], ["genre", "ジャンル"], ["duration", "時間"]]) assert.ok(tt.includes(`headBtn("${k}", "${l}"`), k);
 });
 
 test("アーティストの出し入れ（v3.5.0）：設定の「曲一覧の列」のアルバムの前。名前と既定（オン）が Rust と画面で同じ。通常の表示ではタイトルの下の段を出し入れする", () => {

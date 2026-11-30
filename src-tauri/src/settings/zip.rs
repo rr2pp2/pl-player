@@ -6,6 +6,10 @@
 //! v3.2.0：着せ替えの取り込み用に、人が作った zip（Windows のエクスプローラーなどで圧縮したもの）も読む
 //! `scan` と `extract` を足した。圧縮の方式は stored（無圧縮）と deflate だけ。deflate を戻すのは、
 //! 画像の部品（png）の下に既に入っている `miniz_oxide` 0.8.9（新しいクレートは無い）。設定の `read` は変えていない。
+//!
+//! v3.13.1：設定の `read` が断る文に入れる zip の中の名前を、着せ替えと同じ見え方にした（`skins::names::shown_name`。
+//! 見えない文字・制御文字は `[U+XXXX]`、置き換えたあとで 195 文字を超えれば切って `…`）。3.13.0 までは名前をそのまま入れていて、
+//! U+202E や数万文字の名前がそのまま画面の知らせに出ていた。読む・断る決まりそのものは変えていない
 
 use std::io::{Read, Write};
 
@@ -116,6 +120,8 @@ const MAX_ENTRIES: usize = 4096;
 /// - 各項目のデータの範囲（ローカルヘッダの頭からデータの終わりまで）が、ほかの項目や中央ディレクトリと重なれば断る
 ///   （同じデータを何千回も指す zip で、展開のメモリが何十倍にもなっていた）
 /// - 取り出した中身の合計も上限を超えない。同じ名前が2つあれば断る
+///
+/// v3.13.1：断る文の中の zip の名前は `shown_name` を通す（着せ替えの取り込みと同じ見え方。docs\着せ替え_仕様.md 3章）
 pub fn read<R: Read>(input: &mut R, want: &dyn Fn(&str) -> bool) -> Result<Vec<Entry>, String> {
     read_limited(input, want, MAX_ZIP_BYTES)
 }
@@ -170,15 +176,17 @@ fn read_limited<R: Read>(input: &mut R, want: &dyn Fn(&str) -> bool, max: u64) -
             return Err("zip: bad central directory".into());
         }
         let name = String::from_utf8_lossy(b.get(p + 46..p + 46 + name_len).ok_or("zip: short")?).into_owned();
+        // 断る文に入れる形（v3.13.1）。名前そのものは、取り出す名前の比べに使う
+        let shown = crate::skins::names::shown_name(&name);
         p += 46 + name_len + extra_len + comment_len;
         if p > cd_end {
             return Err("zip: bad central directory".into());
         }
         if method != 0 {
-            return Err(format!("zip: compressed entry not supported: {name}"));
+            return Err(format!("zip: compressed entry not supported: {shown}"));
         }
         if csize != usize_ {
-            return Err(format!("zip: size mismatch: {name}"));
+            return Err(format!("zip: size mismatch: {shown}"));
         }
         if u32_at(&b, local) != Some(0x0403_4b50) {
             return Err("zip: bad local header".into());
@@ -186,29 +194,29 @@ fn read_limited<R: Read>(input: &mut R, want: &dyn Fn(&str) -> bool, max: u64) -
         // ローカルヘッダの大きさも中央ディレクトリと同じでなければ断る（このアプリは両方に書く）
         let local_size = u32_at(&b, local + 18).ok_or("zip: short")? as usize;
         if local_size != csize || u16_at(&b, local + 8) != Some(0) {
-            return Err(format!("zip: local header mismatch: {name}"));
+            return Err(format!("zip: local header mismatch: {shown}"));
         }
         let ln = u16_at(&b, local + 26).ok_or("zip: short")? as usize;
         let le = u16_at(&b, local + 28).ok_or("zip: short")? as usize;
         let data_start = local + 30 + ln + le;
         let data_end = data_start.checked_add(csize).ok_or("zip: truncated")?;
         if data_end > cd_off {
-            return Err(format!("zip: entry overlaps the central directory: {name}"));
+            return Err(format!("zip: entry overlaps the central directory: {shown}"));
         }
-        ranges.push((local, data_end, name.clone()));
+        ranges.push((local, data_end, shown.clone()));
         total += csize as u64;
         if total > max {
             return Err("zip: entries too large in total".into());
         }
         if b.get(data_start..data_end).is_none() {
-            return Err(format!("zip: truncated: {name}"));
+            return Err(format!("zip: truncated: {shown}"));
         }
         // 危ない名前（親フォルダへ出る・絶対パス）と、要らない名前は中身を写さない
         if name.contains("..") || name.starts_with('/') || name.contains(':') || !want(&name) {
             continue;
         }
         if picked.iter().any(|(n, ..)| *n == name) {
-            return Err(format!("zip: duplicate entry: {name}"));
+            return Err(format!("zip: duplicate entry: {shown}"));
         }
         picked.push((name, crc, data_start, data_end));
     }
@@ -223,7 +231,7 @@ fn read_limited<R: Read>(input: &mut R, want: &dyn Fn(&str) -> bool, max: u64) -
     for (name, crc, start, end) in picked {
         let data = &b[start..end];
         if crc32(data) != crc {
-            return Err(format!("zip: crc mismatch: {name}"));
+            return Err(format!("zip: crc mismatch: {}", crate::skins::names::shown_name(&name)));
         }
         out.push(Entry { name, data: data.to_vec() });
     }
@@ -566,5 +574,41 @@ mod tests {
         )
         .unwrap();
         assert!(read(&mut std::io::Cursor::new(&dup), &|_| true).err().unwrap().contains("duplicate"));
+    }
+
+    /// v3.13.1：断る文に入る zip の中の名前は、着せ替えと同じ見え方（`shown_name`）。見えない文字は `[U+XXXX]`、長い名前は切って `…`
+    #[test]
+    fn names_in_errors_are_shown_like_skins() {
+        use crate::skins::names::{shown_name, NAME_SHOWN_MAX};
+        let weird = format!("background/a\u{202E}gnp.exe\u{0007}{}", "x".repeat(60_000));
+        let mut buf = Vec::new();
+        write(&mut buf, &[Entry { name: weird.clone(), data: vec![1, 2, 3, 4] }]).unwrap();
+        let central = 30 + weird.len() + 4;
+        let check = |e: &str, head: &str| {
+            assert!(e.starts_with(head), "{}", &e[..80.min(e.len())]);
+            assert!(!e.contains('\u{202E}') && !e.contains('\u{0007}'), "raw characters leaked");
+            assert!(e.contains("[U+202E]") && e.contains("[U+0007]"));
+            assert!(e.ends_with('…'));
+            assert_eq!(&e[head.len()..], shown_name(&weird));
+            assert!(e.chars().count() <= head.chars().count() + NAME_SHOWN_MAX + 1, "{} chars", e.chars().count());
+        };
+        // 方式が stored でない（中央ディレクトリの方式を 8 にする）
+        let mut b = buf.clone();
+        b[central + 10] = 8;
+        check(&read(&mut std::io::Cursor::new(&b), &|_| true).err().unwrap(), "zip: compressed entry not supported: ");
+        // 中身が CRC と合わない（取り出す名前のとき）
+        let mut b = buf.clone();
+        b[30 + weird.len()] ^= 0xFF;
+        check(&read(&mut std::io::Cursor::new(&b), &|_| true).err().unwrap(), "zip: crc mismatch: ");
+        // 同じ名前が2つ
+        let mut dup = Vec::new();
+        write(&mut dup, &[Entry { name: weird.clone(), data: vec![1] }, Entry { name: weird.clone(), data: vec![2] }]).unwrap();
+        check(&read(&mut std::io::Cursor::new(&dup), &|_| true).err().unwrap(), "zip: duplicate entry: ");
+        // ふつうの名前は今までどおりそのまま
+        let mut b = Vec::new();
+        write(&mut b, &[Entry { name: "background/bg.png".into(), data: vec![1, 2, 3, 4] }]).unwrap();
+        let c = 30 + "background/bg.png".len() + 4;
+        b[c + 10] = 8;
+        assert_eq!(read(&mut std::io::Cursor::new(&b), &|_| true).err().unwrap(), "zip: compressed entry not supported: background/bg.png");
     }
 }
