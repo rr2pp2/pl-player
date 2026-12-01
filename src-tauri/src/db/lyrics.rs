@@ -170,6 +170,14 @@ pub struct ImportLyrics {
 pub fn import_by_paths(db: &Db, rows: &[ImportLyrics]) -> AppResult<(usize, usize)> {
     let mut conn = db.writer();
     let tx = conn.transaction()?;
+    let r = import_by_paths_in(&tx, rows)?;
+    tx.commit()?;
+    Ok(r)
+}
+
+/// v3.15.1：`import_by_paths` の中身（呼び出し側のトランザクションの中で書く。設定の読み込みは、プレイリスト・お気に入り・フォルダ・印・歌詞・
+/// 設定を1つのトランザクションにする）
+pub fn import_by_paths_in(tx: &Connection, rows: &[ImportLyrics]) -> AppResult<(usize, usize)> {
     let mut applied = std::collections::HashSet::new();
     let mut missing = std::collections::HashSet::new();
     for row in rows {
@@ -182,7 +190,7 @@ pub fn import_by_paths(db: &Db, rows: &[ImportLyrics]) -> AppResult<(usize, usiz
             tx.execute("DELETE FROM lyrics_sources WHERE track_id = ?1", [id])?;
             for (kind, v) in [(StoredKind::Manual, &row.manual), (StoredKind::External, &row.external)] {
                 if let Some((text, format)) = v {
-                    upsert(&tx, id, kind, text, format)?;
+                    upsert(tx, id, kind, text, format)?;
                 }
             }
         }
@@ -195,7 +203,6 @@ pub fn import_by_paths(db: &Db, rows: &[ImportLyrics]) -> AppResult<(usize, usiz
         )?;
         applied.insert(id);
     }
-    tx.commit()?;
     Ok((applied.len(), missing.len()))
 }
 

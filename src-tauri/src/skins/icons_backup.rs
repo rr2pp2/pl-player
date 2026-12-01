@@ -49,7 +49,7 @@ fn invalid(why: impl std::fmt::Display) -> AppError {
     AppError::new(ErrorKind::SettingsIconsInvalid, why.to_string())
 }
 
-fn place(dirs: &Dirs) -> swap::Place<'_> {
+pub(crate) fn place(dirs: &Dirs) -> swap::Place<'_> {
     swap::Place { live: &dirs.icons, staging: &dirs.icon_staging, label: "icons", folder_kind: ErrorKind::SettingsIconsFolder }
 }
 
@@ -187,8 +187,8 @@ pub fn check_target(dirs: &Dirs) -> AppResult<()> {
 }
 
 /// zip のアイコンで `icons\` を丸ごと置き換える。全部を一時の場所に書いて確かめてから入れ替えるので、どこで失敗しても前のアイコンが残る。
-/// **呼び出し側が `files_lock` を持って呼ぶ**（戻すときもその鍵の中なので、戻しでは鍵を取らない）
-pub fn replace_all(dirs: &Dirs, planned: &Planned) -> AppResult<swap::Replaced> {
+/// **呼び出し側が `files_lock` を持って呼ぶ**（戻すときもその鍵の中なので、戻しでは鍵を取らない）。v3.15.1：`token` は設定の読み込みの印（`settings::journal`）
+pub fn replace_all(dirs: &Dirs, planned: &Planned, token: &str) -> AppResult<swap::Replaced> {
     let pl = place(dirs);
     pl.check()?;
     let set = pl.new_set()?;
@@ -196,7 +196,7 @@ pub fn replace_all(dirs: &Dirs, planned: &Planned) -> AppResult<swap::Replaced> 
         let _ = fs::remove_dir_all(&set);
         return Err(e);
     }
-    let r = pl.swap_in(&set, None)?;
+    let r = pl.swap_in(&set, None, token)?;
     tracing::info!("settings import: manual icons replaced ({} from the zip)", planned.len());
     Ok(r)
 }

@@ -79,6 +79,8 @@ export type ErrorCode =
   // 取り違え（v3.15.0）：設定の zip をスキンの取り込みで開いた・スキンの zip を設定の読み込みで開いた
   | "skin_zip_is_settings"
   | "settings_zip_is_skin"
+  // v3.15.1：スキンがもう 30 個入っているので、新しいスキンを取り込まなかった
+  | "skin_limit"
   | "other";
 
 /** v3.3.0：曲をごみ箱へ移した結果。移せなかった曲は、ファイルもライブラリもそのまま */
@@ -489,7 +491,7 @@ export interface BackupReport {
   skins: number;
   /** v3.15.0：読み込み：zip にスキンの欄（skins/index.json）があり、この PC のスキンを zip のものに置き換えた */
   skinsReplaced: boolean;
-  /** v3.15.0：書き出し：読めない・スキンの zip の大きさ（25MB）に収まらないので入れなかったスキンの数 */
+  /** v3.15.0：書き出し：読めない・スキンの zip の大きさ（25MB）に収まらないので入れなかったスキンの数（v3.15.1：リンクになっているスキンも） */
   skinsSkipped: number;
   /** v3.15.0：読み込み：書き出したときに使っていたスキンが zip に無かったので、既定の見た目にした */
   skinActiveMissing: boolean;
@@ -648,6 +650,11 @@ export interface SkinAsset {
   width: number;
   height: number;
   animated: boolean;
+  /**
+   * v3.15.1：スキンの画像の版（取り込み・入れ替えのたびに変わる。path にも still にも同じ値を付ける）。fileUrl で URL に `?v=` として付け、
+   * 同じ id で中身の違うスキンが入っても前の絵を出さない。追加した立ち絵（ファイルの名前が変わる）は null
+   */
+  rev?: string | null;
 }
 
 export interface SkinThemedAsset {
@@ -745,6 +752,8 @@ export interface SkinCharacterRow {
   name: string;
   preview: string | null;
   animated: boolean;
+  /** v3.15.1：見本の画像の版（そのスキンの SkinAsset.rev と同じ） */
+  rev: string | null;
 }
 
 export interface AvatarList {
@@ -788,6 +797,8 @@ export interface SkinSummary {
   preview: string | null;
   /** 読めないスキン（消すことだけできる） */
   broken: ErrorCode | null;
+  /** v3.15.1：見本の画像の版（SkinAsset.rev と同じ。既定のスキン・読めないスキンは null） */
+  rev: string | null;
 }
 
 export interface SkinWarning {

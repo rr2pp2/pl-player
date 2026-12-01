@@ -30,8 +30,9 @@ export const RAIL_MAX_PX = 480;
 export const MIN_LIST_SIDE_PX = 634;
 
 export interface CharacterLike {
-  playing: { path: string; still: string | null };
-  stopped: { path: string; still: string | null };
+  /** v3.15.1：rev はスキンの画像の版（Rust の AssetRef.rev。URL に付ける）。追加した立ち絵は null */
+  playing: { path: string; still: string | null; rev?: string | null };
+  stopped: { path: string; still: string | null; rev?: string | null };
   /** 立ち絵ごとの幅（スキンの widthPx・追加した立ち絵の 180）。v3.9.0 置き方には使わない */
   widthPx?: number;
   /** 高さの上限（立ち絵ごと）。× 大きさ が絵の高さ */
@@ -253,10 +254,12 @@ export function characterLayout(i: CharacterInput): CharacterLayout | null {
 //   （2枚のときは画像の場所が違うので、場所だけで重ならない）
 
 export interface CharacterFrame {
-  /** 画面の要素の key。画像の場所だけ（再生・一時停止で変わらない） */
+  /** 画面の要素の key。画像の場所だけ（再生・一時停止で変わらない）。v3.15.1：画像の版も入れる（版が変われば別の要素として読み直す） */
   key: string;
   state: "playing" | "stopped";
   src: string;
+  /** v3.15.1：画像の版（fileUrl で URL に付ける）。無ければ null */
+  rev: string | null;
   /** 見せている絵か（false なら読み込んだまま見えなくする） */
   shown: boolean;
 }
@@ -277,22 +280,28 @@ export function characterStage(i: CharacterInput): CharacterStage | null {
   const scale = clampScale(i.scale);
   const state = i.playing ? "playing" : "stopped";
   const on = layout !== null;
-  const frame = (s: "playing" | "stopped", src: string, shown: boolean): CharacterFrame => ({ key: characterFrameKey(src), state: s, src, shown });
+  const frame = (s: "playing" | "stopped", src: string, rev: string | null | undefined, shown: boolean): CharacterFrame => ({
+    key: characterFrameKey(src, rev),
+    state: s,
+    src,
+    rev: rev ?? null,
+    shown,
+  });
   let frames: CharacterFrame[];
   if (i.reducedMotion) {
     const a = c[state];
-    frames = [frame(state, a.still ?? a.path, on)];
+    frames = [frame(state, a.still ?? a.path, a.rev, on)];
   } else if (c.playing.path === c.stopped.path) {
-    frames = [frame(state, c.playing.path, on)];
+    frames = [frame(state, c.playing.path, c.playing.rev, on)];
   } else {
-    frames = (["stopped", "playing"] as const).map((s) => frame(s, c[s].path, on && s === state));
+    frames = (["stopped", "playing"] as const).map((s) => frame(s, c[s].path, c[s].rev, on && s === state));
   }
   return { layout, frames, widthPx: layout ? layout.widthPx : idealRailWidth(i.windowWidth, scale), maxHeightPx: Math.round(c.maxHeightPx * scale) };
 }
 
-/** 立ち絵の要素の key：画像の場所だけ（状態を入れない。上の「動く画像を頭に戻さない」） */
-export function characterFrameKey(src: string): string {
-  return src;
+/** 立ち絵の要素の key：画像の場所だけ（状態を入れない。上の「動く画像を頭に戻さない」）。v3.15.1：画像の版があれば足す */
+export function characterFrameKey(src: string, rev?: string | null): string {
+  return rev ? `${src}?v=${rev}` : src;
 }
 
 /**

@@ -44,6 +44,7 @@ import {
   validRgbTriple,
 } from "../src/skins/tokens.ts";
 import { pickIconPath, pickLayeredIcon, repeatState, shuffleState, SKIN_FALLBACK, starState, volumeState, withRev } from "../src/skins/icons.ts";
+import { errorText } from "../src/messages/ja.ts";
 import { wrapParts } from "../src/components/wrapParts.ts";
 import { hasManualIcon, ICON_GROUPS, ICON_SLOTS, iconZoneKey, manualIconCount, parseIconZone, routeDrop, SIDEBAR_PX, slotPx } from "../src/skins/iconSlots.ts";
 import {
@@ -307,9 +308,9 @@ test("立ち絵（v3.3.0）：再生中と停止中の2枚を読み込んだま�
   assert.notDeepEqual(key(other), key(stopped));
   // 動きを減らす：今の状態の止まった絵だけ（もう1枚は読まない）
   const r1 = characterStage({ ...base, reducedMotion: true })!;
-  assert.deepEqual(r1.frames, [{ key: "stopped.first.png", state: "stopped", src: "stopped.first.png", shown: true }]);
+  assert.deepEqual(r1.frames, [{ key: "stopped.first.png", state: "stopped", src: "stopped.first.png", rev: null, shown: true }]);
   const r2 = characterStage({ ...base, reducedMotion: true, playing: true })!;
-  assert.deepEqual(r2.frames, [{ key: "playing.first.png", state: "playing", src: "playing.first.png", shown: true }]);
+  assert.deepEqual(r2.frames, [{ key: "playing.first.png", state: "playing", src: "playing.first.png", rev: null, shown: true }]);
   // 止まった絵が無い（動かない画像）ならその絵
   const still = characterStage({ ...base, reducedMotion: true, character: { ...ch, stopped: { path: "stopped.png", still: null } } })!;
   assert.equal(still.frames[0].src, "stopped.png");
@@ -1924,8 +1925,9 @@ test("v3.12.0：説明が空なら行を作らない。絵の無い「スキン�
   assert.equal(avatarPreviewText("avatar"), "");
   assert.ok(view.includes('<span className="avatar-preview-text">{avatarPreviewText(r.kind)}</span>'));
   // 立ち絵のあるスキンのときは、今までどおりその絵（Rust が解いた停止中の静止画）を出す
-  assert.ok(view.includes('const src = r.kind === "skin" ? props.skinStill : r.preview;'));
-  assert.ok(view.includes("const skinStill = skinChar ? skinChar.stopped.still ?? skinChar.stopped.path : null;"));
+  // v3.15.1：画像の版（rev）も URL に付ける
+  assert.ok(view.includes('const url = r.kind === "skin" ? fileUrl(props.skinStill?.path, props.skinStill?.rev) : fileUrl(r.preview, r.previewRev);'));
+  assert.ok(view.includes("const skinStill: SkinStill = skinChar ? { path: skinChar.stopped.still ?? skinChar.stopped.path, rev: skinChar.stopped.rev ?? null } : null;"));
 });
 
 // ---------------- v3.12.1：立ち絵のカードの説明を短く・高さをそろえる ----------------
@@ -2172,4 +2174,66 @@ test("v3.13.1：Dark の選んだ行の面はビルドで 48/255（#7c6cff30）�
   assert.deepEqual(contrastWarningsOrError(D, {}), { rows: [], error: null });
   // Light は変えていない
   assert.equal(Math.round(contrastColor(BUILT.light["--c-selected"]).a * 255), Math.round(0.12 * 255));
+});
+
+// ---------------- v3.15.1：スキンの画像の版・スキンの数の上限 ----------------
+
+test("v3.15.1：スキンの画像（アイコン・立ち絵・見本）は、Rust が付けた版（rev）を URL に ?v= で付ける。版が変われば URL も立ち絵の要素の key も変わる", () => {
+  // アイコン：スキンのアイコンも版を返す（3.15.0 までは手のアイコンだけ）。代わりのアイコン（SKIN_FALLBACK）も、その画像の版
+  const icons = {
+    IconPlay: { default: { dark: { path: "skins/a/play.png", still: null, rev: "r1" }, light: null } },
+    IconShuffle: { default: { dark: { path: "skins/a/shuffle.png", still: null, rev: "r1" }, light: null } },
+  };
+  assert.deepEqual(pickLayeredIcon(null, icons, "IconPlay", "default", "dark", false), { path: "skins/a/play.png", rev: "r1" });
+  assert.deepEqual(pickLayeredIcon(null, icons, "IconShufflePlay", "default", "dark", false), { path: "skins/a/shuffle.png", rev: "r1" });
+  assert.equal(withRev("asset://skins/a/play.png", "r1"), "asset://skins/a/play.png?v=r1");
+  // 版の無い画像（前の形）は、今までどおり何も付けない
+  const old = { IconPlay: { default: { dark: { path: "skins/a/play.png", still: null }, light: null } } };
+  assert.deepEqual(pickLayeredIcon(null, old, "IconPlay", "default", "dark", false), { path: "skins/a/play.png", rev: null });
+  assert.equal(pickIconPath(icons, "IconPlay", "default", "dark", false), "skins/a/play.png");
+  // 立ち絵：版が変われば key が変わる（同じパスでも別の要素として読み直す）。版が同じなら、再生・一時停止で key は変わらない
+  const ch = (rev: string | null) => ({
+    playing: { path: "skins/a/character/playing.gif", still: "skins/a/derived/p.png", rev },
+    stopped: { path: "skins/a/character/stopped.png", still: null, rev },
+    maxHeightPx: 420,
+  });
+  const base = { visible: true, scale: 1, view: "all", windowWidth: 1200, paneWidth: centerWidth(1200, false), playing: false, reducedMotion: false };
+  const a = characterStage({ ...base, character: ch("r1") })!;
+  const b = characterStage({ ...base, character: ch("r2") })!;
+  const a2 = characterStage({ ...base, character: ch("r1"), playing: true })!;
+  assert.deepEqual(a.frames.map((f) => f.rev), ["r1", "r1"]);
+  assert.deepEqual(a.frames.map((f) => f.key), ["skins/a/character/stopped.png?v=r1", "skins/a/character/playing.gif?v=r1"]);
+  assert.notDeepEqual(b.frames.map((f) => f.key), a.frames.map((f) => f.key));
+  assert.deepEqual(a2.frames.map((f) => f.key), a.frames.map((f) => f.key));
+  // 動きを減らす（最初の1コマ）も同じ版
+  assert.equal(characterStage({ ...base, character: ch("r1"), reducedMotion: true, playing: true })!.frames[0].rev, "r1");
+  // 版の無い立ち絵（追加した立ち絵）は key もパスだけ（3.15.0 までと同じ）
+  assert.equal(characterFrameKey("avatars/x/playing-1.png", null), "avatars/x/playing-1.png");
+  // 立ち絵の欄：取り込んだスキンの立ち絵のカードは、その版を持つ
+  const rows = avatarRows({ skins: [{ skinId: "sky", name: "空", preview: "skins/sky/derived/s.png", animated: false, rev: "r9" }], avatars: [], max: 30 }, null, false);
+  assert.equal(rows.find((r) => r.kind === "skinCharacter")!.previewRev, "r9");
+  // 画面のどの出し口も版を渡す（fileUrl の2つ目）。fileUrl は withRev と同じ形で付ける
+  const ev = read("../src/ipc/events.ts");
+  assert.ok(ev.includes("export function fileUrl(path: string | null | undefined, rev?: string | null): string | null {"));
+  assert.ok(ev.includes("return withRev(convertFileSrc(path), rev ?? null);"));
+  assert.ok(read("../src/components/CharacterLayer.tsx").includes("url: fileUrl(f.src, f.rev)"));
+  assert.ok(read("../src/views/SettingsSkins.tsx").includes("const url = fileUrl(props.x.preview, props.x.rev);"));
+  assert.ok(read("../src/stores/skin.ts").includes("return picked ? withRev(fileUrl(picked.path), picked.rev) : null;"));
+  // Rust が版を付けて渡す（AssetRef・SkinSummary・SkinCharacterRow）
+  const pkg = read("../src-tauri/src/skins/package.rs");
+  assert.ok(pkg.includes("rev: Some(self.rev.clone()),"));
+  assert.ok(pkg.includes("rev: Some(inst.rev.clone()),"));
+  assert.ok(read("../src-tauri/src/skins/avatars.rs").includes("rev: Some(inst.rev.clone()) });"));
+});
+
+test("v3.15.1：スキンの取り込みは 30 個まで（設定の zip と同じ1つの値）。いっぱいのときの文は日本語だけで、削除してから取り込むよう書く", () => {
+  assert.match(errorText.skin_limit, /^取り込めるスキンは 30 個までです/);
+  assert.match(errorText.skin_limit, /削除してから/);
+  const mod = read("../src-tauri/src/skins/mod.rs");
+  assert.ok(mod.includes("    pub const MAX_SKINS: usize = 30;"));
+  // 設定の zip の上限は、同じ定数を指すだけ（値を二重に持たない）
+  const sb = read("../src-tauri/src/skins/skins_backup.rs");
+  assert.ok(sb.includes("pub use crate::skins::limits::MAX_SKINS;"));
+  assert.ok(!/const MAX_SKINS: usize = \d+/.test(sb));
+  assert.ok(read("../src-tauri/src/error.rs").includes("    SkinLimit,"));
 });

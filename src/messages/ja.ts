@@ -91,6 +91,8 @@ export const errorText: Record<ErrorCode, string> = {
   // 取り違え（v3.15.0）。何も入れていない・何も変えていない
   skin_zip_is_settings: "これは設定のバックアップの zip です。「設定」→「アプリ」の「読み込む…」から開いてください。",
   settings_zip_is_skin: "これはスキンの zip です。「設定」→「着せ替え」の「＋ zip を取り込む…」から開いてください。",
+  // スキンの数（v3.15.1）。何も入れていない
+  skin_limit: "取り込めるスキンは 30 個までです（設定のバックアップに入れられる数と同じ）。使わないスキンを削除してから、もう一度取り込んでください。",
   other: "処理を完了できませんでした。",
 };
 
@@ -479,7 +481,8 @@ export function backupReportTexts(r: BackupReport, kind: "export" | "import"): {
         `設定を書き出しました（プレイリスト${r.playlists}件・お気に入り${r.favorites}曲・フォルダ${r.folders}件・スキン${r.skins}個・` +
         `手で入れたアイコン${r.icons}個・立ち絵${r.avatars}体・手で直したタグの印${r.tagEdits}曲・歌詞${r.lyrics}曲）`,
     });
-    if (r.skinsSkipped > 0) out.push({ level: "error", text: `読めないスキン・大きすぎるスキン（1つ 25MB まで）${r.skinsSkipped} 個は、zip に入れませんでした。` });
+    // v3.15.1：スキンのフォルダの中でリンク（ショートカットではなく、シンボリックリンク・ジャンクション）になっているスキンも、ここに数える
+    if (r.skinsSkipped > 0) out.push({ level: "error", text: `読めないスキン・リンクになっているスキン・大きすぎるスキン（1つ 25MB まで）${r.skinsSkipped} 個は、zip に入れませんでした。` });
     if (r.iconsSkipped > 0) out.push({ level: "error", text: `画像が見つからないか読めない手のアイコン ${r.iconsSkipped} 個は、zip に入れませんでした。` });
     if (r.avatarsSkipped > 0) out.push({ level: "error", text: `読めない立ち絵 ${r.avatarsSkipped} 体は、zip に入れませんでした。` });
     if (r.lyricsSkipped > 0) out.push({ level: "error", text: `決まりに合わない歌詞（1曲 1MB まで・中身の無い歌詞）が ${r.lyricsSkipped} 曲にあったので、その歌詞は zip に入れませんでした。` });

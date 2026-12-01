@@ -28,8 +28,9 @@ const INDEX_VERSION: u32 = 1;
 /// v3.15.0（検査 1 回目 N1。作者の決定）：設定の zip に入れられるスキンの数。立ち絵と同じ 30。
 /// 読み込み：zip の目録が 30 を超えたら zip 全体を断る（中のスキンは1つずつ展開して一時の場所に書くので、他人から受け取った zip 1つで
 /// ディスクを埋めたり、長く固まったりしないように。中を deflate で縮めれば、96MB の中に数百のスキンを入れられるため）。
-/// 書き出し：この PC のスキンが 30 を超えたら書き出さずに断る（`SettingsTooManySkins`）。スキンの取り込みそのものには上限を足さない
-pub const MAX_SKINS: usize = 30;
+/// 書き出し：この PC のスキンが 30 を超えたら書き出さずに断る（`SettingsTooManySkins`）。
+/// v3.15.1：スキンの取り込みも同じ 30 個まで（`package::check_room`）。値は `skins::limits::MAX_SKINS` の1か所だけに持ち、ここはそれを指す
+pub use crate::skins::limits::MAX_SKINS;
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -54,7 +55,7 @@ fn entry_name(id: &str) -> String {
 }
 
 /// 入れ替える場所
-fn place(dirs: &Dirs) -> swap::Place<'_> {
+pub(crate) fn place(dirs: &Dirs) -> swap::Place<'_> {
     swap::Place { live: &dirs.skins, staging: &dirs.staging, label: "skins", folder_kind: ErrorKind::SettingsSkinsFolder }
 }
 
@@ -63,28 +64,22 @@ pub struct Exported {
     pub entries: Vec<zip::Entry>,
     /// zip に入れたスキンの数
     pub count: usize,
-    /// 読めない・スキンの取り込みの大きさ（25MB）に収まらないので入れなかったスキンの数
+    /// 読めない・スキンの取り込みの大きさ（25MB）に収まらないので入れなかったスキンの数。
+    /// v3.15.1：`skins\` の中でリンク（シンボリックリンク・ジャンクション）になっているスキンも、ここに数える（3.15.0 は黙って入れなかった）
     pub skipped: usize,
     /// v3.15.0（検査 1 回目 N2）：`skins\` がリンク・読めないので、目録を置かなかった（読み込む PC のスキンに触らない zip になる）
     pub unreadable: bool,
 }
 
-/// 入っているスキンの id（名前の順）。`skins\` が無ければ空。リンク・読めないなら None（0 個と区別する。検査 1 回目 N2）
-fn ids(dirs: &Dirs) -> Option<Vec<String>> {
+/// 入っているスキンの id（名前の順）と、リンクになっているスキンの数。`skins\` が無ければ空。リンク・読めないなら None（0 個と区別する。検査 1 回目 N2）
+fn ids(dirs: &Dirs) -> Option<InstalledCount> {
     if !swap::listable(&dirs.skins) {
         return None;
     }
-    let Ok(rd) = fs::read_dir(&dirs.skins) else { return Some(vec![]) };
     // 検査 2 回目 N4：数えるのはフォルダだけ（リンクでないもの）。スキンの id の形の名前のファイルやリンクは、スキンではないので数えない
-    // （数えると、30 個のスキンと1つのファイルで 31 個とされ、一覧から消せないもののために書き出せなくなった）
-    let mut v: Vec<String> = rd
-        .flatten()
-        .filter(|e| fs::symlink_metadata(e.path()).map(|m| m.is_dir() && !is_reparse(&m)).unwrap_or(false))
-        .filter_map(|e| e.file_name().to_str().map(|s| s.to_string()))
-        .filter(|n| names::valid_id(n))
-        .collect();
-    v.sort();
-    Some(v)
+    // （数えると、30 個のスキンと1つのファイルで 31 個とされ、一覧から消せないもののために書き出せなくなった）。
+    // v3.15.1：リンクは数とは別に返し、書き出しの「入れなかった」に入れる（3.15.0 は黙って入れなかった）。数え方は取り込みの上限と同じ（`count_installed`）
+    Some(count_installed(dirs).unwrap_or_default())
 }
 
 /// 入っているスキンを全部、zip の項目にする（目録は 0 個でも置く）。読めないスキン・取り込みの大きさに収まらないスキンは入れずに数える。
@@ -92,7 +87,7 @@ fn ids(dirs: &Dirs) -> Option<Vec<String>> {
 pub fn export_entries(dirs: &Dirs, budget: u64, app_version: &str) -> AppResult<Exported> {
     // 取り込み・削除・置き換えと行き違わないよう、読み終えるまで鍵を持つ
     let _f = files_lock();
-    let Some(all) = ids(dirs) else {
+    let Some(InstalledCount { ids: all, links }) = ids(dirs) else {
         // 「0 個」の目録を置くと、読み込んだ PC のスキンが全部消える。目録を置かず、読み込んでも触らない zip にして知らせる
         tracing::warn!("settings export: the skins folder is a link or cannot be read; skins were not exported");
         return Ok(Exported { entries: vec![], count: 0, skipped: 0, unreadable: true });
@@ -100,9 +95,12 @@ pub fn export_entries(dirs: &Dirs, budget: u64, app_version: &str) -> AppResult<
     if all.len() > MAX_SKINS {
         return Err(AppError::new(ErrorKind::SettingsTooManySkins, format!("{} skins (max {MAX_SKINS})", all.len())));
     }
+    if links > 0 {
+        tracing::warn!("settings export: {links} skin(s) in the skins folder are links and were not exported");
+    }
     let mut rows = vec![];
     let mut entries = vec![];
-    let mut skipped = 0;
+    let mut skipped = links;
     let mut used: u64 = 0;
     for id in all {
         let inst = match load(dirs, &id, app_version) {
@@ -234,8 +232,8 @@ fn is_skin_rule(kind: ErrorKind) -> bool {
 }
 
 /// zip のスキンで `skins\` を丸ごと置き換える。スキンを1つずつ取り込みと同じく確かめて一時の場所に書き、読み込んで確かめてから入れ替えるので、
-/// どこで失敗しても前のスキンが残る（一時の場所は消す）
-pub fn replace_all(dirs: &Dirs, planned: &Planned, app_version: &str) -> AppResult<swap::Replaced> {
+/// どこで失敗しても前のスキンが残る（一時の場所は消す）。v3.15.1：`token` は設定の読み込みの印（退けた前のスキンの名前に付ける。`settings::journal`）
+pub fn replace_all(dirs: &Dirs, planned: &Planned, app_version: &str, token: &str) -> AppResult<swap::Replaced> {
     let _f = files_lock();
     let pl = place(dirs);
     pl.check()?;
@@ -244,7 +242,7 @@ pub fn replace_all(dirs: &Dirs, planned: &Planned, app_version: &str) -> AppResu
         let _ = fs::remove_dir_all(&set);
         return Err(e);
     }
-    let r = pl.swap_in(&set, Some(files_lock))?;
+    let r = pl.swap_in(&set, Some(files_lock), token)?;
     tracing::info!("settings import: skins replaced ({} from the zip)", planned.len());
     Ok(r)
 }

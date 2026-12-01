@@ -58,12 +58,21 @@
 //! DB・設定の書き込みが失敗したら、立ち絵の入れ替えを戻す（前の立ち絵に戻る）。立ち絵の入れ替えを先にするのは、入れ替えが
 //! （フォルダが使われている・書けない などで）失敗しうる段のうち、戻せる形でいちばん先に済ませられるため。逆の順だと、
 //! 入れ替えに失敗したとき設定と DB だけが読み込まれた形が残る（DB の書き込みは1つのトランザクションではないので戻せない）
+//!
+//! v3.15.1：
+//! - DB の書き込み（ライブラリのフォルダ・お気に入り・プレイリスト・手で直した印・歌詞・設定）を1つのトランザクションにした（`write_rest`）。
+//!   途中で失敗したら DB は読み込みの前のままで、入れ替えたフォルダも戻す（3.1.1 から、そこまで書いた分が残っていた。仕様書 6.1）。
+//!   順番は今までどおり「確かめる → フォルダを入れ替える → DB を書いて確定させる」（確定させた DB は戻せないので、戻せる入れ替えを先に済ませる）
+//! - 入れ替えのあと DB を確定させる前に落ちたとき：入れ替えの前に控え（`settings::journal`）を書き、確定と同じトランザクションで印を書く。
+//!   次の起動で照らし、確定していなければ入れ替えを戻す（どちらかだけが入った形を残さない）
+//! - 断る文は、種別を選ばず詳しいところを画面に出さない（`for_screen`。3.15.0 は v3.15.0 の 7 種別だけ）
 
 use std::fs;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use super::journal::{self, Journal};
 use super::store::{self, AppSettings};
 use super::zip;
 use crate::db::{self, Db};
@@ -166,7 +175,7 @@ pub struct BackupReport {
     pub skins: usize,
     /// v3.15.0：読み込み：zip にスキンの欄（目録）があり、この PC のスキンを zip のものに置き換えた
     pub skins_replaced: bool,
-    /// v3.15.0：書き出し：読めない・スキンの zip の大きさ（25MB）に収まらないので入れなかったスキンの数
+    /// v3.15.0：書き出し：読めない・スキンの zip の大きさ（25MB）に収まらないので入れなかったスキンの数（v3.15.1：リンクになっているスキンも）
     pub skins_skipped: usize,
     /// v3.15.0：読み込み：書き出したときに当てていたスキンが zip に無かったので、既定の見た目にした
     pub skin_active_missing: bool,
@@ -347,27 +356,24 @@ pub(crate) fn export_entries(db: &Db, settings: &AppSettings, bg_dir: &Path, dir
     Ok((entries, report))
 }
 
-/// 検査 2 回目 N3'：設定の書き出し・読み込みで断ったとき、画面へ返す前に詳しいところ（英語の内部の文・zip の中の名前・DB の文）を外す種別。
-/// 画面には種別の文（`src\messages\ja.ts`）だけを出し、詳しいところはログに残す（手で入れるアイコンの `icons::for_screen` と同じ考え）。
-/// v3.15.0 で足した種別だけ。3.14.0 からの種別（`SettingsAvatarsInvalid`・`SettingsAvatarsFolder`・`SettingsTooLarge`）と、それより前の種別は、
-/// 3.14.0 までと同じく詳しいところを出す（作者が見てきた出方を変えない）
-pub(crate) const QUIET_KINDS: [ErrorKind; 7] = [
-    ErrorKind::SettingsSkinsInvalid,
-    ErrorKind::SettingsSkinsFolder,
-    ErrorKind::SettingsIconsInvalid,
-    ErrorKind::SettingsIconsFolder,
-    ErrorKind::SettingsLyricsInvalid,
-    ErrorKind::SettingsTooManySkins,
-    ErrorKind::SettingsRollbackFailed,
-];
-
-/// 窓口から画面へ返す前に通す（`QUIET_KINDS` なら詳しいところをログへ移して空にする。ほかはそのまま）
+/// 設定の書き出し・読み込みの窓口（`commands::settings`）が、断ったエラーを画面へ返す前に通す。詳しいところ（英語の内部の文・zip の中の名前・
+/// DB の文・ファイルのパス）をログへ移して空にし、画面には種別の文（`src\messages\ja.ts`。日本語）だけを出す（手で入れるアイコンの
+/// `icons::for_screen` と同じ考え）。
+///
+/// 3.15.0（検査 2 回目 N3'）は、3.15.0 で足した 7 種別（`settings_skins_invalid`・`settings_skins_folder`・`settings_icons_invalid`・
+/// `settings_icons_folder`・`settings_lyrics_invalid`・`settings_too_many_skins`・`settings_rollback_failed`）だけを空にし、
+/// それより前の種別は英語の詳しいところを出したままだった（言語がそろわない。3.15.0 の検査2）。
+/// **v3.15.1 から、種別を選ばず全部空にする。**書き出し・読み込みが返しうる古い種別を洗い出すと、
+/// 3.14.0 からの `settings_avatars_invalid`・`settings_avatars_folder`・`settings_too_large`、それより前からの `unsupported_format`
+/// （zip・JSON が壊れている・manifest の版）・`file_not_found`・`access_denied`（選んだ zip・書く先・データのフォルダを開けない）・`database`・
+/// `other`（JSON にできない・名前の変えの失敗など）。どれも種別の文だけで意味が通る。種別ごとに並べると、あとで足した種別が漏れるため、
+/// 並べずに全部を通す（取り違えの `settings_zip_is_skin` は、もともと空）
 pub fn for_screen(e: AppError) -> AppError {
-    if QUIET_KINDS.contains(&e.kind) {
-        tracing::warn!("settings backup refused: {:?} {}", e.kind, e.detail);
-        return AppError::new(e.kind, String::new());
+    if e.detail.is_empty() {
+        return e;
     }
-    e
+    tracing::warn!("settings backup refused: {:?} {}", e.kind, e.detail);
+    AppError::new(e.kind, String::new())
 }
 
 /// 設定 zip から取り出す名前（ほかの名前は中身を写さない。v3.1.1）
@@ -619,21 +625,45 @@ pub(crate) fn import_entries(db: &Db, entries: &[zip::Entry], bg_dir: &Path, dir
             (BUILTIN_ID.to_string(), true)
         }
     });
+    // v3.15.1：フォルダを入れ替えるときは、先に控えを書く（入れ替えたあと DB を確定させる前に落ちたら、次の起動で入れ替えを戻すため。
+    // settings::journal）。書けなければ、まだ何も変えていないので、そのまま断る
+    let places: Vec<crate::settings::swap::Place<'_>> = [
+        planned_skins.is_some().then(|| skin_zip::place(dirs)),
+        planned_icons.is_some().then(|| icon_zip::place(dirs)),
+        planned.is_some().then(|| avatar_zip::place(dirs)),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let journal = if places.is_empty() { None } else { Some(Journal::begin(dirs, &places)?) };
+    let token = journal.as_ref().map(|j| j.token().to_string()).unwrap_or_else(crate::skins::package::new_token);
     // 入れ替える（スキン → 手で入れたアイコン → 立ち絵。ここが最初に書く段。スキンは取り込みと同じ確かめに落ちれば、まだ何も入れ替えていない）。
-    // 途中で失敗したら、それまでの入れ替えを戻す。このあとの段が失敗しても、全部戻す
+    // 途中で失敗したら、それまでの入れ替えを戻す。このあとの段（DB）が失敗しても、全部戻す
     let mut swaps = Swaps::default();
-    if let Err(e) = swaps.run(dirs, planned_skins.as_ref(), planned_icons.as_ref(), planned.as_ref()) {
-        return Err(swaps.rollback_after(e));
+    if let Err(e) = swaps.run(dirs, planned_skins.as_ref(), planned_icons.as_ref(), planned.as_ref(), &token) {
+        return Err(give_up(&mut swaps, journal, e));
     }
     let zip_icon_set = planned_icons.as_ref().map(|p| p.icons());
+    // v3.15.1：DB（フォルダ・お気に入り・プレイリスト・手で直した印・歌詞・設定）は1つのトランザクション。控えがあれば、同じトランザクションで
+    // 「この読み込みが確定した」印も書く。失敗すれば DB は読み込み前のまま（トランザクションごと捨てる）で、入れ替えも戻す
     let rest = write_rest(
         db,
         entries,
         bg_dir,
         Parsed { settings, zip_avatar, zip_colors, zip_icons, zip_icon_set, zip_active, folders, favs, pls, tag_edits, lyrics },
+        journal.as_ref().map(|j| j.token()),
     );
+    #[cfg(test)]
+    if rest.is_ok() && crash::here("after-commit") {
+        // テスト用：DB を確定させたあと、控えを消す前に落ちた形（退けた前のものも、控えも残す）
+        std::mem::forget(std::mem::take(&mut swaps));
+        return Err(AppError::other("crashed after the commit (test)"));
+    }
     match rest {
         Ok((settings, mut report, folder_list)) => {
+            if let Some(j) = journal {
+                j.finish();
+            }
             report.outputs = outputs.is_some();
             report.avatars_replaced = planned.is_some();
             report.avatars = planned.as_ref().map(|p| p.len()).unwrap_or(0);
@@ -651,7 +681,47 @@ pub(crate) fn import_entries(db: &Db, entries: &[zip::Entry], bg_dir: &Path, dir
                 replaced_icons: swaps.icons.take(),
             })
         }
-        Err(e) => Err(swaps.rollback_after(e)),
+        Err(e) => Err(give_up(&mut swaps, journal, e)),
+    }
+}
+
+/// v3.15.1：読み込みの失敗の後始末。入れ替えを戻し（`Swaps::rollback_after`）、控えを消す（戻せなかったものがあっても消す。3.15.0 と同じく
+/// `SettingsRollbackFailed` で知らせ、次の起動では戻さない：そのあと使う人が入れたスキンなどを、起動で消さないため）
+fn give_up(swaps: &mut Swaps, journal: Option<Journal>, e: AppError) -> AppError {
+    #[cfg(test)]
+    if crash::here("fail") {
+        // テスト用：その場で落ちた形（入れ替えを戻さず、控えも残す。退けた前のものも消さない）
+        std::mem::forget(std::mem::take(swaps));
+        return e;
+    }
+    let e = swaps.rollback_after(e);
+    if let Some(j) = journal {
+        j.finish();
+    }
+    e
+}
+
+/// テスト用：読み込みの途中でアプリが落ちた形を作る（この糸（スレッド）の次の読み込みだけ）
+#[cfg(test)]
+pub(crate) mod crash {
+    use std::cell::Cell;
+    thread_local! {
+        static AT: Cell<Option<&'static str>> = const { Cell::new(None) };
+    }
+    /// `"before-commit"`：DB に全部書いたあと、確定させる前に落ちる。`"after-commit"`：確定させたあと、控えを消す前に落ちる。
+    /// `"fail"`：次に失敗したところで落ちる（入れ替えの名前の変えの間で止める `swap::tests::stop_between_renames_next` と組み合わせる）
+    pub(crate) fn next(stage: &'static str) {
+        AT.with(|c| c.set(Some(stage)));
+    }
+    pub(crate) fn here(stage: &str) -> bool {
+        AT.with(|c| {
+            if c.get() == Some(stage) {
+                c.set(None);
+                true
+            } else {
+                false
+            }
+        })
     }
 }
 
@@ -670,15 +740,16 @@ impl Swaps {
         skins: Option<&skin_zip::Planned>,
         icons: Option<&icon_zip::Planned>,
         avatars: Option<&avatar_zip::Planned>,
+        token: &str,
     ) -> AppResult<()> {
         if let Some(p) = skins {
-            self.skins = Some(skin_zip::replace_all(dirs, p, APP_VERSION)?);
+            self.skins = Some(skin_zip::replace_all(dirs, p, APP_VERSION, token)?);
         }
         if let Some(p) = icons {
-            self.icons = Some(icon_zip::replace_all(dirs, p)?);
+            self.icons = Some(icon_zip::replace_all(dirs, p, token)?);
         }
         if let Some(p) = avatars {
-            self.avatars = Some(avatar_zip::replace_all(dirs, p)?);
+            self.avatars = Some(avatar_zip::replace_all(dirs, p, token)?);
         }
         Ok(())
     }
@@ -727,8 +798,11 @@ struct Parsed {
 }
 
 /// 確かめたあとの書き込み（背景・ライブラリのフォルダ・お気に入り・プレイリスト・手で直した印・設定）。v3.14.0 で import_entries から分けた
-/// （立ち絵の入れ替えのあとに走り、失敗したら呼び出し側が入れ替えを戻す）
-fn write_rest(db: &Db, entries: &[zip::Entry], bg_dir: &Path, parsed: Parsed) -> AppResult<ImportedParts> {
+/// （立ち絵の入れ替えのあとに走り、失敗したら呼び出し側が入れ替えを戻す）。
+/// v3.15.1：DB の書き込み（フォルダ・お気に入り・プレイリスト・手で直した印・歌詞・設定）を1つのトランザクションにした（3.1.1 から、途中で失敗すると
+/// そこまで書いた分が残っていた）。`token` があれば（フォルダを入れ替えたとき）、同じトランザクションで「この読み込みが確定した」印
+/// （`journal::DB_KEY`）も書く。背景の画像はファイルなのでトランザクションの外（使うのは設定を書いたときだけ。失敗しても設定は前の背景を指したまま）
+fn write_rest(db: &Db, entries: &[zip::Entry], bg_dir: &Path, parsed: Parsed, token: Option<&str>) -> AppResult<ImportedParts> {
     let Parsed { mut settings, zip_avatar, zip_colors, zip_icons, zip_icon_set, zip_active, folders, favs, pls, tag_edits, lyrics } = parsed;
     let mut report = BackupReport::default();
     // 背景画像：zip から取り出し、画像として最後まで読めるものだけを、自前の名前でデータフォルダへ（v3.1.1 の6）
@@ -760,52 +834,7 @@ fn write_rest(db: &Db, entries: &[zip::Entry], bg_dir: &Path, parsed: Parsed) ->
     if !rejected.is_empty() {
         tracing::warn!("settings import: {} network folder(s) were not added", rejected.len());
     }
-    {
-        let conn = db.writer();
-        for fo in &folders {
-            let _ = conn.execute(
-                "INSERT OR IGNORE INTO library_folders (path, recursive, added_at) VALUES (?1, ?2, ?3)",
-                rusqlite::params![fo.path, fo.recursive as i64, db::now_ms()],
-            );
-        }
-    }
     report.folders = folders.len();
-    // お気に入り
-    let applied = db::tracks::set_favorite_by_paths(db, &favs)?;
-    report.favorites = applied;
-    report.favorites_missing = favs.len().saturating_sub(applied);
-    // プレイリスト（同じ名前があれば「（読み込み）」を付けて別に作る）
-    let existing: Vec<String> = db::playlists::list(db)?.into_iter().map(|p| p.name).collect();
-    for p in pls {
-        let name = if existing.contains(&p.name) {
-            format!("{}（読み込み）", p.name)
-        } else {
-            p.name.clone()
-        };
-        let id = db::playlists::create(db, &name)?;
-        let mut ids = vec![];
-        for path in &p.paths {
-            match db::tracks::id_by_path(db, path)? {
-                Some(t) => ids.push(t),
-                None => report.playlist_tracks_missing += 1,
-            }
-        }
-        report.playlist_tracks += ids.len();
-        db::playlists::add_tracks(db, id, &ids)?;
-        report.playlists += 1;
-    }
-    // v3.14.0：手で直したタグの印。この PC のライブラリにある曲にだけ足す（前の印に OR。消さない）
-    if let Some(marks) = &tag_edits {
-        let (applied, missing) = db::tracks::add_manual_edits_by_paths(db, marks)?;
-        report.tag_edits = applied;
-        report.tag_edits_missing = missing;
-    }
-    // v3.15.0：歌詞。この PC のライブラリにある同じパスの曲に入れる（もう歌詞があれば zip の歌詞で上書き。1つのトランザクション）
-    if let Some(rows) = &lyrics {
-        let (applied, missing) = db::lyrics::import_by_paths(db, rows)?;
-        report.lyrics = applied;
-        report.lyrics_missing = missing;
-    }
     // v3.2.0：着せ替えの設定は読み込まない（スキンそのものは zip に入らず、別の PC には無いことがあるため）。
     // v3.15.0：ただしスキンの目録のある zip では、使うスキンも zip の値にする（スキンも置き換えたので。下の zip_active）。大きさなどは今もこの PC のまま。
     // v3.10.0：ただし手で選んだ色は zip の値にする（下。値そのものが入っていて、ファイルに頼らないため）。
@@ -833,7 +862,66 @@ fn write_rest(db: &Db, entries: &[zip::Entry], bg_dir: &Path, parsed: Parsed) ->
         report.skin_active_missing = missing;
     }
     settings.skin = skin;
-    store::save(db, &settings)?;
+    // v3.15.1：ここから DB。1つのトランザクションで書き、全部書けたら確定させる。途中で失敗したら、トランザクションごと捨てる
+    // （`tx` を確定させずに手放すと、SQLite が書いた分を全部取り消す。アプリが落ちたときも、次に開いたときに同じく取り消される）
+    let mut conn = db.writer();
+    let tx = conn.transaction()?;
+    // ライブラリのフォルダ（3.15.0 までは書けなくても黙って続けていた。v3.15.1 から、書けなければ読み込み全体を断る）
+    for fo in &folders {
+        tx.execute(
+            "INSERT OR IGNORE INTO library_folders (path, recursive, added_at) VALUES (?1, ?2, ?3)",
+            rusqlite::params![fo.path, fo.recursive as i64, db::now_ms()],
+        )?;
+    }
+    // お気に入り
+    let applied = db::tracks::set_favorite_by_paths_in(&tx, &favs)?;
+    report.favorites = applied;
+    report.favorites_missing = favs.len().saturating_sub(applied);
+    // プレイリスト（同じ名前があれば「（読み込み）」を付けて別に作る）
+    let existing: Vec<String> = db::playlists::names_in(&tx)?;
+    for p in pls {
+        let name = if existing.contains(&p.name) {
+            format!("{}（読み込み）", p.name)
+        } else {
+            p.name.clone()
+        };
+        let id = db::playlists::create_in(&tx, &name)?;
+        let mut ids = vec![];
+        for path in &p.paths {
+            match db::tracks::id_by_path_in(&tx, path)? {
+                Some(t) => ids.push(t),
+                None => report.playlist_tracks_missing += 1,
+            }
+        }
+        report.playlist_tracks += ids.len();
+        db::playlists::add_tracks_in(&tx, id, &ids)?;
+        report.playlists += 1;
+    }
+    // v3.14.0：手で直したタグの印。この PC のライブラリにある曲にだけ足す（前の印に OR。消さない）
+    if let Some(marks) = &tag_edits {
+        let (applied, missing) = db::tracks::add_manual_edits_by_paths_in(&tx, marks)?;
+        report.tag_edits = applied;
+        report.tag_edits_missing = missing;
+    }
+    // v3.15.0：歌詞。この PC のライブラリにある同じパスの曲に入れる（もう歌詞があれば zip の歌詞で上書き）
+    if let Some(rows) = &lyrics {
+        let (applied, missing) = db::lyrics::import_by_paths_in(&tx, rows)?;
+        report.lyrics = applied;
+        report.lyrics_missing = missing;
+    }
+    store::save_in(&tx, &settings)?;
+    // v3.15.1：フォルダを入れ替えたときは、この読み込みが確定した印（控えの印）も同じトランザクションで書く（settings::journal）
+    if let Some(t) = token {
+        db::settings::set_in(&tx, journal::DB_KEY, &serde_json::Value::String(t.to_string()))?;
+    }
+    #[cfg(test)]
+    if crash::here("before-commit") {
+        // テスト用：全部書いたあと、確定させる前に落ちた形（tx は確定させずに手放すので取り消される。入れ替えは呼び出し側が戻さずに残す）
+        crash::next("fail");
+        return Err(AppError::other("crashed before the commit (test)"));
+    }
+    tx.commit()?;
+    drop(conn);
     let folder_list = folders.into_iter().map(|f| (f.path, f.recursive)).collect();
     Ok((settings, report, folder_list))
 }
@@ -845,6 +933,10 @@ mod tests_v3_14;
 #[cfg(test)]
 #[path = "backup_tests_v3_15.rs"]
 mod tests_v3_15;
+
+#[cfg(test)]
+#[path = "backup_tests_v3_15_1.rs"]
+mod tests_v3_15_1;
 
 #[cfg(test)]
 mod tests {

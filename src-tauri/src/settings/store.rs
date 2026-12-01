@@ -426,6 +426,11 @@ pub fn save(db: &Db, s: &AppSettings) -> AppResult<()> {
     db::settings::set(db, KEY, &serde_json::to_value(s)?)
 }
 
+/// v3.15.1：`save` を、渡された接続（設定の読み込みのトランザクション）で書く
+pub fn save_in(conn: &rusqlite::Connection, s: &AppSettings) -> AppResult<()> {
+    db::settings::set_in(conn, KEY, &serde_json::to_value(s)?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

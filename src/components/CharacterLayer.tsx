@@ -11,7 +11,8 @@ export function CharacterLayer(props: { stage: CharacterStage }) {
   const st = props.stage;
   const [bad, setBad] = useState<Set<string>>(() => new Set());
   const frames = st.frames
-    .map((f) => ({ ...f, url: fileUrl(f.src) }))
+    // v3.15.1：スキンの立ち絵は画像の版を URL に付ける（同じ id で中身の違うスキンが入っても前の絵を出さない）
+    .map((f) => ({ ...f, url: fileUrl(f.src, f.rev) }))
     .filter((f): f is typeof f & { url: string } => !!f.url && !bad.has(f.url));
   if (frames.length === 0) return null;
   return (

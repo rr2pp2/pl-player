@@ -153,7 +153,8 @@ test("v3.15.0：書き出したあとの知らせに、スキン・アイコン�
   const t = backupReportTexts({ ...base, skins: 2, icons: 3, avatars: 2, tagEdits: 5, lyrics: 7, skinsSkipped: 1, iconsSkipped: 2, lyricsSkipped: 1 }, "export");
   assert.deepEqual(t, [
     { level: "info", text: "設定を書き出しました（プレイリスト1件・お気に入り3曲・フォルダ1件・スキン2個・手で入れたアイコン3個・立ち絵2体・手で直したタグの印5曲・歌詞7曲）" },
-    { level: "error", text: "読めないスキン・大きすぎるスキン（1つ 25MB まで）1 個は、zip に入れませんでした。" },
+    // v3.15.1：リンクになっているスキンも、ここに数える（3.15.0 の検査3。Rust の skins_backup::export_entries）
+    { level: "error", text: "読めないスキン・リンクになっているスキン・大きすぎるスキン（1つ 25MB まで）1 個は、zip に入れませんでした。" },
     { level: "error", text: "画像が見つからないか読めない手のアイコン 2 個は、zip に入れませんでした。" },
     { level: "error", text: "決まりに合わない歌詞（1曲 1MB まで・中身の無い歌詞）が 1 曲にあったので、その歌詞は zip に入れませんでした。" },
   ]);

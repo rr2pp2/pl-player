@@ -22,6 +22,8 @@ export interface AvatarRow {
   name: string;
   /** 小さな見本（静止画のパス。Rust が確かめた場所だけ）。無ければ null */
   preview: string | null;
+  /** v3.15.1：見本の画像の版（取り込んだスキンの立ち絵だけ。URL に付ける）。ほかは null */
+  previewRev: string | null;
   /** 補足（どのスキンの絵か・停止中の絵が無い など） */
   note: string;
   /**
@@ -78,12 +80,13 @@ export function avatarRows(list: AvatarList | null, skinName: string | null, ski
       kind: "skin",
       name: "スキンの立ち絵",
       preview: null,
+      previewRev: null,
       note: skinHasCharacter ? `いまは「${skinName ?? "既定のスキン"}」の立ち絵` : "当てているスキンに立ち絵があれば出します（いまは無し）",
       badge: null,
       avatarId: null,
       broken: null,
     },
-    { choice: CHOICE_NONE, kind: "none", name: "出さない", preview: null, note: "立ち絵を出しません", badge: null, avatarId: null, broken: null },
+    { choice: CHOICE_NONE, kind: "none", name: "出さない", preview: null, previewRev: null, note: "立ち絵を出しません", badge: null, avatarId: null, broken: null },
   ];
   for (const s of list?.skins ?? []) {
     rows.push({
@@ -91,6 +94,7 @@ export function avatarRows(list: AvatarList | null, skinName: string | null, ski
       kind: "skinCharacter",
       name: s.name,
       preview: s.preview,
+      previewRev: s.rev ?? null,
       note: skinCharacterNote(s.name),
       badge: SKIN_CHARACTER_BADGE,
       avatarId: null,
@@ -103,6 +107,7 @@ export function avatarRows(list: AvatarList | null, skinName: string | null, ski
       kind: "avatar",
       name: a.broken ? "（読めない立ち絵）" : a.name,
       preview: a.broken ? null : a.preview,
+      previewRev: null,
       note: a.broken ? "" : a.hasStopped ? "登録した立ち絵" : "登録した立ち絵（停止中も同じ絵）",
       badge: null,
       avatarId: a.id,

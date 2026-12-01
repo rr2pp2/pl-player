@@ -212,6 +212,8 @@ pub struct SkinCharacterRow {
     pub name: String,
     pub preview: Option<String>,
     pub animated: bool,
+    /// v3.15.1：見本の画像の版（スキンの `Installed::rev`。画面は URL に付ける）
+    pub rev: Option<String>,
 }
 
 /// 設定の「立ち絵」の欄に出す一覧
@@ -452,6 +454,8 @@ impl Avatar {
             width: m.image.width,
             height: m.image.height,
             animated: m.image.animated,
+            // 追加した立ち絵は、差し替えるたびにファイルの名前が変わる（URL も変わる）ので版は付けない
+            rev: None,
         }
     }
 
@@ -533,7 +537,7 @@ pub fn skin_characters(dirs: &Dirs, app_version: &str) -> Vec<SkinCharacterRow> 
         let Ok(inst) = package::load(dirs, &s.id, app_version) else { continue };
         let Some(c) = inst.manifest.character.as_ref() else { continue };
         let animated = [&c.playing, &c.stopped].iter().any(|p| inst.assets.get(p.as_str()).map(|a| a.image.animated).unwrap_or(false));
-        out.push(SkinCharacterRow { skin_id: s.id.clone(), name: s.name.clone(), preview: inst.still_path(&c.stopped), animated });
+        out.push(SkinCharacterRow { skin_id: s.id.clone(), name: s.name.clone(), preview: inst.still_path(&c.stopped), animated, rev: Some(inst.rev.clone()) });
     }
     out
 }
@@ -772,9 +776,8 @@ pub fn delete(dirs: &Dirs, id: &str) -> AppResult<()> {
 pub fn clean_staging(dirs: &Dirs) {
     // v3.14.0：設定の読み込みの入れ替えの途中で落ちていたら、消す前に前の立ち絵を戻す
     backup::recover_interrupted(dirs);
-    if fs::symlink_metadata(&dirs.avatar_staging).map(|m| !package::is_reparse(&m)).unwrap_or(false) {
-        let _ = fs::remove_dir_all(&dirs.avatar_staging);
-    }
+    // v3.15.1：形の違う `replaced-…` は消さずに残す（settings::swap::clean_staging。リンクなら触らないのは今までと同じ）
+    crate::settings::swap::clean_staging(&dirs.avatar_staging);
 }
 
 /// 使う立ち絵を解いた結果

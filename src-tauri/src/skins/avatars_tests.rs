@@ -429,7 +429,7 @@ fn tampered_avatars_are_refused() {
 }
 
 fn ch(tag: &str) -> CharacterAssets {
-    let a = |p: &str| AssetRef { path: format!("{tag}/{p}"), still: None, width: 10, height: 20, animated: false };
+    let a = |p: &str| AssetRef { path: format!("{tag}/{p}"), still: None, width: 10, height: 20, animated: false, rev: None };
     CharacterAssets { playing: a("playing.png"), stopped: a("stopped.png"), width_px: 200, max_height_px: 400, min_window_width_px: 900 }
 }
 

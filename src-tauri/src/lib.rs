@@ -168,6 +168,9 @@ pub(crate) fn data_paths(data_dir: &std::path::Path) -> Paths {
 /// v3.15.0：設定の読み込みでスキン（`skins\`）と手で入れたアイコン（`icons\`）も同じ作りで入れ替えるので、同じくここで作る前に戻す
 pub(crate) fn prepare_data_dirs(paths: &Paths) -> std::io::Result<()> {
     let data_dir = &paths.data_dir;
+    // v3.15.1：前の起動の設定の読み込みが、フォルダを入れ替えたあと DB を確定させる前に落ちていたら、入れ替えを読み込みの前に戻す
+    // （DB の印を見て決める。下の recover_interrupted より先。どちらも、フォルダを作るより先）
+    settings::journal::recover_at_start(data_dir);
     // v3.15.0：スキン（`skins\`）と手で入れたアイコン（`icons\`）も、立ち絵と同じく作る前に戻す
     let looks = skins::Dirs::new(data_dir);
     skins::avatars::backup::recover_interrupted(&looks);

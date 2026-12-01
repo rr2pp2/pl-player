@@ -519,9 +519,8 @@ pub fn start_clean_staging(dirs: &Dirs) {
 
 /// 一時の場所を消す（起動のとき。書く途中で終わったものの残り）
 pub fn clean_staging(dirs: &Dirs) {
-    if fs::symlink_metadata(&dirs.icon_staging).map(|m| !package::is_reparse(&m)).unwrap_or(false) {
-        let _ = fs::remove_dir_all(&dirs.icon_staging);
-    }
+    // v3.15.1：形の違う `replaced-…` は消さずに残す（settings::swap::clean_staging。リンクなら触らないのは今までと同じ）
+    crate::settings::swap::clean_staging(&dirs.icon_staging);
 }
 
 // ---------------- ドロップ ----------------

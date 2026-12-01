@@ -67,7 +67,7 @@ fn invalid(why: impl std::fmt::Display) -> AppError {
 }
 
 /// 入れ替える場所（v3.15.0：入れ替えの作りは settings::swap に切り出し、スキン・手で入れたアイコンと共有する）
-fn place(dirs: &Dirs) -> swap::Place<'_> {
+pub(crate) fn place(dirs: &Dirs) -> swap::Place<'_> {
     swap::Place { live: &dirs.avatars, staging: &dirs.avatar_staging, label: "avatars", folder_kind: ErrorKind::SettingsAvatarsFolder }
 }
 
@@ -276,8 +276,8 @@ pub fn check_target(dirs: &Dirs) -> AppResult<()> {
 pub type ReplacedAvatars = swap::Replaced;
 
 /// zip の立ち絵で `avatars\` を丸ごと置き換える。全部を一時の場所に書いて読み込んで確かめてから入れ替えるので、
-/// どこで失敗しても前の立ち絵が残る（一時の場所は消す）
-pub fn replace_all(dirs: &Dirs, planned: &Planned) -> AppResult<ReplacedAvatars> {
+/// どこで失敗しても前の立ち絵が残る（一時の場所は消す）。v3.15.1：`token` は設定の読み込みの印（`settings::journal`）
+pub fn replace_all(dirs: &Dirs, planned: &Planned, token: &str) -> AppResult<ReplacedAvatars> {
     let _f = files_lock();
     let pl = place(dirs);
     pl.check()?;
@@ -287,7 +287,7 @@ pub fn replace_all(dirs: &Dirs, planned: &Planned) -> AppResult<ReplacedAvatars>
         return Err(e);
     }
     // 入れ替え：今の avatars\ を退けてから、書いたものを avatars\ へ（戻すときは同じ鍵を持つ）
-    let r = pl.swap_in(&set, Some(files_lock))?;
+    let r = pl.swap_in(&set, Some(files_lock), token)?;
     tracing::info!("settings import: avatars replaced ({} from the zip)", planned.len());
     Ok(r)
 }

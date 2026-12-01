@@ -19,6 +19,11 @@
 //!   `recover_interrupted` が戻す（lib.rs の `prepare_data_dirs`。作ったあとでは「ある」になって戻せない。v3.14.0 の検査 2 回目の指摘）
 //! - 戻すものは名前（退けた時刻）でいちばん新しいものを選ぶ（更新時刻は、前の退け残しを消しかけると進むので使わない）。
 //!   v3.15.0：退けるときの時刻は、残っている退け残しのどれよりも大きくする（PC の時計が戻っていても、新しく退けたものがいちばん新しい名前になる）
+//! - v3.15.1：`replaced-` で始まるのに形の違う名前（このアプリが書く `replaced-<20 桁>-<16 桁>` でないもの）は、戻す候補から外し、
+//!   起動の片付け（`clean_staging`）でも消さずにそのまま残す（3.15.0 までは「いちばん古い」扱いで、ほかに無ければ戻していた。
+//!   何が入っているか分からないものを正式の場所へ入れない・消さない）
+//! - v3.15.1：設定の読み込みでは、退けた名前の印（最後の 16 桁）に読み込みの印（`settings::journal`）を使う。DB を確定させる前に落ちたとき、
+//!   次の起動で「どの退けたものが、この読み込みのものか」を名前で見分けて戻すため（`undo_interrupted`）
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -99,12 +104,13 @@ impl Place<'_> {
     }
 
     /// 書いて確かめた `set` を正式の場所へ入れる（今のものは退ける）。失敗したら `set` を消し、前のものを戻して断る。
-    /// `lock` は、あとで `rollback` するときに持つ鍵（呼び出し側がもう持っている鍵なら None）
-    pub(crate) fn swap_in(&self, set: &Path, lock: Option<LockFn>) -> AppResult<Replaced> {
+    /// `lock` は、あとで `rollback` するときに持つ鍵（呼び出し側がもう持っている鍵なら None）。
+    /// v3.15.1：`token` は設定の読み込みの印（`settings::journal`）。退けたものの名前の最後に付ける（起動のとき、この読み込みで退けたものを見分ける）
+    pub(crate) fn swap_in(&self, set: &Path, lock: Option<LockFn>, token: &str) -> AppResult<Replaced> {
         let old = match fs::symlink_metadata(self.live) {
             Err(_) => None,
             Ok(_) => {
-                let old = replaced_name(self.staging);
+                let old = replaced_name_with(self.staging, token);
                 if let Err(e) = rename_retrying(self.live, &old) {
                     let _ = fs::remove_dir_all(set);
                     return Err(self.folder_error(format!(
@@ -160,7 +166,7 @@ fn fresh(dir: &Path, head: &str) -> PathBuf {
     }
 }
 
-/// `replaced-<時刻>-<印>` の時刻（形の違う名前は None。戻す候補ではいちばん古い扱い）
+/// `replaced-<時刻>-<印>` の時刻（形の違う名前は None。v3.15.1：戻す候補から外し、片付けでも消さない）
 pub(crate) fn replaced_time(name: &str) -> Option<u64> {
     let (at, token) = name.strip_prefix("replaced-")?.split_once('-')?;
     (at.len() == 20 && package::valid_token(token)).then(|| at.parse().ok()).flatten()
@@ -171,15 +177,121 @@ fn newest_replaced(staging: &Path) -> Option<u64> {
     fs::read_dir(staging).ok()?.flatten().filter_map(|e| replaced_time(e.file_name().to_str()?)).max()
 }
 
-/// 退けたものの置き場所の名前：`replaced-<退けた時刻（ミリ秒・20 桁）>-<印>`。戻すときは名前の順（時刻の順）で選ぶので、
-/// 時刻は今の時刻と、残っている退け残しの時刻 + 1 の大きいほう（時計が戻っていても、いちばん新しい名前になる）
-pub(crate) fn replaced_name(staging: &Path) -> PathBuf {
+/// 退けるときの時刻：今の時刻と、残っている退け残しの時刻 + 1 の大きいほう（時計が戻っていても、いちばん新しい名前になる）
+fn replaced_at(staging: &Path) -> u64 {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
-    let at = match newest_replaced(staging) {
+    match newest_replaced(staging) {
         Some(n) => now.max(n.saturating_add(1)),
         None => now,
-    };
-    fresh(staging, &format!("replaced-{at:020}"))
+    }
+}
+
+/// 退けたものの置き場所の名前：`replaced-<退けた時刻（ミリ秒・20 桁）>-<印>`。戻すときは名前の順（時刻の順）で選ぶ。
+/// v3.15.1：読み込みは印を決めた `replaced_name_with` を使う。こちらはテストで落ちた形を作るときだけ
+#[cfg(test)]
+pub(crate) fn replaced_name(staging: &Path) -> PathBuf {
+    fresh(staging, &format!("replaced-{:020}", replaced_at(staging)))
+}
+
+/// v3.15.1：印を決めた名前（`replaced-<時刻>-<token>`）。設定の読み込みの印を使う（`undo_interrupted` が名前で見分ける）。
+/// 同じ名前がもうあれば（同じ印を2回使った。ふつうは起きない）時刻を 1 ずつ進める
+pub(crate) fn replaced_name_with(staging: &Path, token: &str) -> PathBuf {
+    debug_assert!(package::valid_token(token));
+    let mut at = replaced_at(staging);
+    loop {
+        let p = staging.join(format!("replaced-{at:020}-{token}"));
+        if fs::symlink_metadata(&p).is_err() {
+            return p;
+        }
+        at = at.saturating_add(1);
+    }
+}
+
+/// v3.15.1：印が `token` の退けたもの（`replaced-<20 桁>-<token>`）のうち、いちばん新しいもの。無ければ None。リンク・フォルダでないものは見ない
+fn replaced_by(staging: &Path, token: &str) -> Option<PathBuf> {
+    let rd = fs::read_dir(staging).ok()?;
+    let tail = format!("-{token}");
+    rd.flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_str()?.to_string();
+            let at = replaced_time(&name)?;
+            if !name.ends_with(&tail) {
+                return None;
+            }
+            let m = fs::symlink_metadata(e.path()).ok()?;
+            (m.is_dir() && !package::is_reparse(&m)).then(|| (at, e.path()))
+        })
+        .max()
+        .map(|(_, p)| p)
+}
+
+/// v3.15.1：設定の読み込みが DB を確定させる前に落ちたとき（`settings::journal::recover_at_start`）の戻し。
+/// この読み込み（`token`）で退けたものがあれば、今の `<live>\`（入れたもの。無いこともある）を退けて消し、退けたものを `<live>\` へ戻す。
+/// 退けたものが無く、読み込みの前に `<live>\` が無かった（`had_live` が false）のに今はあれば、それは入れたものなので退けて消す。
+/// どちらでもなければ、この場所の入れ替えはまだ始まっていなかった（何もしない）。戻せなかったら false（ログに書く）
+pub(crate) fn undo_interrupted(live: &Path, staging: &Path, token: &str, had_live: bool, label: &str) -> bool {
+    let old = replaced_by(staging, token);
+    let live_now = fs::symlink_metadata(live).ok();
+    if old.is_none() && (had_live || live_now.is_none()) {
+        return true;
+    }
+    if let Some(m) = &live_now {
+        if package::is_reparse(m) {
+            // 入れたものはリンクにならない。何が起きたか分からないので触らない
+            tracing::warn!("{label}: the folder is a link; an interrupted settings import was not undone");
+            return false;
+        }
+        let away = fresh(staging, "rolled-back");
+        if let Err(e) = rename_retrying(live, &away) {
+            tracing::warn!("{label} could not be moved away after an interrupted settings import: {e}");
+            return false;
+        }
+        let _ = fs::remove_dir_all(&away);
+    }
+    if let Some(old) = old {
+        if let Err(e) = rename_retrying(&old, live) {
+            tracing::warn!("{label} could not be put back after an interrupted settings import: {e}");
+            return false;
+        }
+    }
+    tracing::warn!("{label} were put back: the settings import before the last exit did not finish");
+    true
+}
+
+/// v3.15.1：起動のときの一時の場所の片付け。中身を消すが、`replaced-` で始まるのに形の違う名前のものは消さずに残す
+/// （戻す候補にもしない。何が入っているか分からないため）。残すものが無ければ一時の場所ごと消す。一時の場所がリンクなら触らない
+pub(crate) fn clean_staging(staging: &Path) {
+    match fs::symlink_metadata(staging) {
+        Ok(m) if m.is_dir() && !package::is_reparse(&m) => {}
+        _ => return,
+    }
+    let Ok(rd) = fs::read_dir(staging) else { return };
+    let mut kept = 0;
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if name.starts_with("replaced-") && replaced_time(&name).is_none() {
+            tracing::warn!("{}: left a folder of an unknown form alone: {name}", name_of(staging));
+            kept += 1;
+            continue;
+        }
+        let p = e.path();
+        match fs::symlink_metadata(&p) {
+            // リンクはリンクだけを外す（先は辿らない）
+            Ok(m) if package::is_reparse(&m) => {
+                let _ = fs::remove_dir(&p).or_else(|_| fs::remove_file(&p));
+            }
+            Ok(m) if m.is_dir() => {
+                let _ = fs::remove_dir_all(&p);
+            }
+            Ok(_) => {
+                let _ = fs::remove_file(&p);
+            }
+            Err(_) => {}
+        }
+    }
+    if kept == 0 {
+        let _ = fs::remove_dir_all(staging);
+    }
 }
 
 /// 入れ替えたあとの、退けた前のもの。手放すと消す（呼び出し側が設定と DB を書き終え、画面が前の絵を手放してから）。
@@ -259,11 +371,9 @@ pub(crate) fn recover_interrupted(live: &Path, staging: &Path, label: &str) -> b
         .flatten()
         .filter_map(|e| {
             let name = e.file_name().to_str()?.to_string();
-            if !name.starts_with("replaced-") {
-                return None;
-            }
-            // 形の違う名前（このアプリが書く形でないもの）は時刻 0（いちばん古い）として、ほかに無いときだけ戻す
-            let at = replaced_time(&name).unwrap_or(0);
+            // v3.15.1：形の違う名前（このアプリが書く形でないもの）は戻す候補にしない（消さずにそのまま残す。clean_staging も残す）。
+            // 3.15.0 までは時刻 0（いちばん古い）として、ほかに無いときは戻していた
+            let at = replaced_time(&name)?;
             let m = fs::symlink_metadata(e.path()).ok()?;
             (m.is_dir() && !package::is_reparse(&m)).then(|| (at, name, e.path()))
         })
@@ -350,6 +460,93 @@ pub(crate) mod tests {
         fs::write(q.join("mark"), b"newest").unwrap();
         assert!(recover_interrupted(&live, &d, "test"));
         assert_eq!(fs::read(live.join("mark")).unwrap(), b"newest");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// v3.15.1（3.14.0 の検査3）：`replaced-` で始まるのに形の違う名前は、戻す候補にしない（いちばん古い扱いにもしない）。
+    /// 形の合うものだけから、いちばん新しいものを戻す。形の違うものは、起動の片付けでも消さずに残す
+    #[test]
+    fn odd_replaced_names_are_never_put_back_nor_removed() {
+        let d = crate::test_tmp().join(format!("plp-swap-odd-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        let staging = d.join("staging");
+        let live = d.join("live");
+        fs::create_dir_all(&staging).unwrap();
+        let odd = [
+            "replaced-x".to_string(),
+            "replaced-123-0123456789abcdef".to_string(),
+            format!("replaced-{:020}-NOTATOKEN", 5u64),
+            format!("replaced-{:020}-0123456789abcdef-extra", 9u64),
+            format!("replaced-{:020}", 7u64),
+        ];
+        for n in &odd {
+            fs::create_dir(staging.join(n)).unwrap();
+            fs::write(staging.join(n).join("mark"), n.as_bytes()).unwrap();
+        }
+        // 形の違うものしか無い：戻さない（`live\` は無いまま）
+        assert!(!recover_interrupted(&live, &staging, "test"));
+        assert!(fs::symlink_metadata(&live).is_err());
+        // 形の合う古いもの（時刻 1）と形の違うものがある：形の合うものを戻す（3.15.0 までも同じ。形の違うものが「新しい」名前の並びでも選ばない）
+        let good = staging.join(format!("replaced-{:020}-{}", 1u64, package::new_token()));
+        fs::create_dir(&good).unwrap();
+        fs::write(good.join("mark"), b"good").unwrap();
+        assert!(recover_interrupted(&live, &staging, "test"));
+        assert_eq!(fs::read(live.join("mark")).unwrap(), b"good");
+        // 片付け：形の違うものは中身ごと残り、ほかの一時のもの（書きかけ・退け残し・ファイル）は消える
+        fs::create_dir(staging.join("import-0123456789abcdef")).unwrap();
+        fs::create_dir(staging.join(format!("replaced-{:020}-{}", 2u64, package::new_token()))).unwrap();
+        fs::write(staging.join("loose.tmp"), b"x").unwrap();
+        clean_staging(&staging);
+        let mut left: Vec<String> = fs::read_dir(&staging).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        left.sort();
+        let mut want = odd.to_vec();
+        want.sort();
+        assert_eq!(left, want);
+        for n in &odd {
+            assert_eq!(fs::read(staging.join(n).join("mark")).unwrap(), n.as_bytes());
+        }
+        // 形の違うものが無ければ、一時の場所ごと消える（3.15.0 までと同じ）
+        for n in &odd {
+            fs::remove_dir_all(staging.join(n)).unwrap();
+        }
+        fs::create_dir(staging.join("import-0123456789abcdef")).unwrap();
+        clean_staging(&staging);
+        assert!(!staging.exists());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// v3.15.1：DB を確定させる前に落ちた読み込みの戻し（`undo_interrupted`）は、その読み込みの印の退けたものだけを戻す
+    #[test]
+    fn undo_puts_back_only_this_imports_folder() {
+        let d = crate::test_tmp().join(format!("plp-swap-undo-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        let staging = d.join("staging");
+        let live = d.join("live");
+        fs::create_dir_all(&staging).unwrap();
+        let (mine, other) = (package::new_token(), package::new_token());
+        // 前の読み込みの退け残し（別の印）と、この読み込みで退けたもの。live は入れたもの
+        fs::create_dir(staging.join(format!("replaced-{:020}-{other}", 9u64))).unwrap();
+        fs::create_dir(staging.join(format!("replaced-{:020}-{mine}", 3u64))).unwrap();
+        fs::write(staging.join(format!("replaced-{:020}-{mine}", 3u64)).join("mark"), b"before").unwrap();
+        fs::create_dir(&live).unwrap();
+        fs::write(live.join("mark"), b"zip").unwrap();
+        assert!(undo_interrupted(&live, &staging, &mine, true, "test"));
+        assert_eq!(fs::read(live.join("mark")).unwrap(), b"before");
+        assert!(staging.join(format!("replaced-{:020}-{other}", 9u64)).is_dir(), "the other import's folder is not touched");
+        // この場所の入れ替えが始まる前に落ちた（印の退けたものが無く、前から live があった）：何もしない
+        assert!(undo_interrupted(&live, &staging, &package::new_token(), true, "test"));
+        assert_eq!(fs::read(live.join("mark")).unwrap(), b"before");
+        // 前は live が無かったのに今はある（入れたもの）：退けて消す
+        let fresh_live = d.join("fresh");
+        fs::create_dir(&fresh_live).unwrap();
+        assert!(undo_interrupted(&fresh_live, &staging, &package::new_token(), false, "test"));
+        assert!(!fresh_live.exists());
+        // 2回の名前の変えの間（live が無い）：退けたものを戻す
+        let t = package::new_token();
+        let mid = d.join("mid");
+        fs::create_dir(staging.join(format!("replaced-{:020}-{t}", 4u64))).unwrap();
+        assert!(undo_interrupted(&mid, &staging, &t, true, "test"));
+        assert!(mid.is_dir());
         let _ = fs::remove_dir_all(&d);
     }
 }

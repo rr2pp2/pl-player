@@ -103,10 +103,13 @@ function WindowNote() {
   );
 }
 
-function RowPreview(props: { row: AvatarRow; skinStill: string | null }) {
+/** 「スキンの立ち絵」のカードの見本（当てているスキンの停止中の絵）。v3.15.1：画像の版（rev）も持つ */
+type SkinStill = { path: string; rev: string | null } | null;
+
+function RowPreview(props: { row: AvatarRow; skinStill: SkinStill }) {
   const r = props.row;
-  const src = r.kind === "skin" ? props.skinStill : r.preview;
-  const url = fileUrl(src);
+  // v3.15.1：スキンの絵は画像の版を URL に付ける（同じ id で中身の違うスキンが入っても前の絵を出さない）
+  const url = r.kind === "skin" ? fileUrl(props.skinStill?.path, props.skinStill?.rev) : fileUrl(r.preview, r.previewRev);
   const [bad, setBad] = useState(false);
   return (
     <div className="skin-preview avatar-card-preview" aria-hidden="true">
@@ -367,7 +370,7 @@ const cut = (el: HTMLElement | null) => !!el && (el.scrollHeight > el.clientHeig
  * 入らない分は「…」で切り、切れたときだけ、カードに指を乗せる（キーボードで移る）と吹き出しで全部を出す（avatarCardTip。
  * 読み上げはカードの名前 avatarCardLabel に全部が入っているので、吹き出しの文は読ませない）
  */
-function AvatarCard(props: { row: AvatarRow; on: boolean; skinStill: string | null; onEdit: (r: AvatarRow) => void; onDelete: (r: AvatarRow) => void }) {
+function AvatarCard(props: { row: AvatarRow; on: boolean; skinStill: SkinStill; onEdit: (r: AvatarRow) => void; onDelete: (r: AvatarRow) => void }) {
   const r = props.row;
   const on = props.on;
   const pickable = !r.broken;
@@ -462,7 +465,7 @@ export function AvatarsField() {
   }, [ver, st?.effectiveId]);
   const choice = st?.avatar ?? CHOICE_SKIN;
   const skinChar = st?.skin?.character ?? null;
-  const skinStill = skinChar ? skinChar.stopped.still ?? skinChar.stopped.path : null;
+  const skinStill: SkinStill = skinChar ? { path: skinChar.stopped.still ?? skinChar.stopped.path, rev: skinChar.stopped.rev ?? null } : null;
   const rows = avatarRows(list, st?.skin?.name ?? null, !!skinChar);
   const canCreate = canCreateAvatar(list);
 

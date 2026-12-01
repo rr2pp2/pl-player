@@ -1,6 +1,7 @@
 // event を受けるのはここだけ。名前は Rust 側（commands/mod.rs の ev）と同じ。
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { convertFileSrc } from "@tauri-apps/api/core";
+import { withRev } from "../skins/icons";
 import type {
   AppSettings,
   HotkeyStatus,
@@ -63,8 +64,11 @@ export function on<K extends keyof Handlers>(name: K, cb: (payload: Handlers[K])
 /**
  * ローカルの画像ファイルを画面で表示できる URL にする（asset プロトコル。読めるのはデータフォルダの artwork・backgrounds・skins だけ）。
  * v3.2.0：スキンの画像のパスは、Rust が確かめて返したもの（skins の下）だけを渡す
+ * v3.15.1：`rev`（Rust が付けた画像の版）があれば `?v=<rev>` を付ける（手で入れたアイコンの withRev と同じ形）。スキンの画像は
+ * 取り込み・入れ替えのたびに版が変わるので、同じ id で中身の違うスキンを zip から戻しても、画面が前の絵を出さない（3.15.0 までは
+ * URL が同じままで、再起動まで古い絵が出ることがあった）。asset プロトコルは問い合わせの部分を読まない（ファイルはそのまま）
  */
-export function fileUrl(path: string | null | undefined): string | null {
+export function fileUrl(path: string | null | undefined, rev?: string | null): string | null {
   if (!path) return null;
-  return convertFileSrc(path);
+  return withRev(convertFileSrc(path), rev ?? null);
 }

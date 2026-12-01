@@ -224,13 +224,20 @@ pub fn manual_edits_by_path(db: &Db) -> AppResult<Vec<(String, i64)>> {
 pub fn add_manual_edits_by_paths(db: &Db, marks: &[(String, i64)]) -> AppResult<(usize, usize)> {
     let mut conn = db.writer();
     let tx = conn.transaction()?;
+    let r = add_manual_edits_by_paths_in(&tx, marks)?;
+    tx.commit()?;
+    Ok(r)
+}
+
+/// v3.15.1：`add_manual_edits_by_paths` の中身（呼び出し側のトランザクションの中で書く。設定の読み込みは DB の書き込みを1つのトランザクションにする）
+pub fn add_manual_edits_by_paths_in(conn: &Connection, marks: &[(String, i64)]) -> AppResult<(usize, usize)> {
     let mut applied = std::collections::HashSet::new();
     let mut missing = std::collections::HashSet::new();
     for (path, fields) in marks {
-        let id: Option<i64> = tx.query_row("SELECT id FROM tracks WHERE path = ?1", [path], |r| r.get(0)).optional()?;
+        let id: Option<i64> = conn.query_row("SELECT id FROM tracks WHERE path = ?1", [path], |r| r.get(0)).optional()?;
         match id {
             Some(id) => {
-                mark_manual_edits(&tx, id, *fields)?;
+                mark_manual_edits(conn, id, *fields)?;
                 applied.insert(id);
             }
             None => {
@@ -238,7 +245,6 @@ pub fn add_manual_edits_by_paths(db: &Db, marks: &[(String, i64)]) -> AppResult<
             }
         }
     }
-    tx.commit()?;
     Ok((applied.len(), missing.len()))
 }
 
@@ -609,16 +615,27 @@ pub fn favorite_paths(db: &Db) -> AppResult<Vec<String>> {
 pub fn set_favorite_by_paths(db: &Db, paths: &[String]) -> AppResult<usize> {
     let mut conn = db.writer();
     let tx = conn.transaction()?;
+    let n = set_favorite_by_paths_in(&tx, paths)?;
+    tx.commit()?;
+    Ok(n)
+}
+
+/// v3.15.1：`set_favorite_by_paths` の中身（呼び出し側のトランザクションの中で書く）
+pub fn set_favorite_by_paths_in(conn: &Connection, paths: &[String]) -> AppResult<usize> {
     let mut n = 0;
     for p in paths {
-        n += tx.execute("UPDATE tracks SET favorite = 1 WHERE path = ?1", [p])?;
+        n += conn.execute("UPDATE tracks SET favorite = 1 WHERE path = ?1", [p])?;
     }
-    tx.commit()?;
     Ok(n)
 }
 
 pub fn id_by_path(db: &Db, path: &str) -> AppResult<Option<i64>> {
     let conn = db.reader();
+    id_by_path_in(&conn, path)
+}
+
+/// v3.15.1：`id_by_path` を、渡された接続（設定の読み込みのトランザクション）で引く
+pub fn id_by_path_in(conn: &Connection, path: &str) -> AppResult<Option<i64>> {
     Ok(conn
         .query_row("SELECT id FROM tracks WHERE path = ?1", [path], |r| r.get(0))
         .optional()?)

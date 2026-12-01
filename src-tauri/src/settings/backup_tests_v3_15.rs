@@ -12,15 +12,15 @@ use crate::skins::icons;
 use crate::skins::package;
 use crate::skins::testkit::*;
 
-const VER: &str = "3.15.0";
+pub(super) const VER: &str = "3.15.0";
 
 /// 1台の PC（tests_v3_14 と同じ形。置き場所の名前が tests_v3_14 と重ならないように頭に v15 を付ける。並んで走っても互いのフォルダを消さない）
-fn pc(tag: &str) -> Pc {
+pub(super) fn pc(tag: &str) -> Pc {
     super::tests_v3_14::pc(&format!("v15-{tag}"))
 }
 
 /// スキンの zip（「書き出す…」と同じ形。色・ボタンのアイコン・ウィンドウのアイコン・動く立ち絵）
-fn skin_zip_bytes(id: &str, color: [u8; 3]) -> Vec<u8> {
+pub(super) fn skin_zip_bytes(id: &str, color: [u8; 3]) -> Vec<u8> {
     let manifest = serde_json::json!({
         "format": "pl-player-skin",
         "schemaVersion": 1,
@@ -44,19 +44,19 @@ fn skin_zip_bytes(id: &str, color: [u8; 3]) -> Vec<u8> {
 }
 
 /// スキンを取り込む（使う人が「＋ zip を取り込む…」で入れるのと同じ道）
-fn install_skin(d: &Dirs, id: &str, color: [u8; 3]) {
+pub(super) fn install_skin(d: &Dirs, id: &str, color: [u8; 3]) {
     let (_, staged) = package::inspect_bytes(&skin_zip_bytes(id, color), d, VER).unwrap();
     package::commit(&staged, d, VER).unwrap();
 }
 
 /// 手でアイコンを入れる（枠に画像を落としたのと同じ確かめと置き方）
-fn put_icon(d: &Dirs, s: &mut AppSettings, name: &str, state: &str, data: Vec<u8>, file: &str) {
+pub(super) fn put_icon(d: &Dirs, s: &mut AppSettings, name: &str, state: &str, data: Vec<u8>, file: &str) {
     let p = icons::prepare(name, state, data, file).unwrap();
     icons::write(d, &p).unwrap();
     icons::set(&mut s.skin.icons, p.name, p.state, Some(p.ext));
 }
 
-fn lyric(db: &Db, id: i64, kind: StoredKind, text: &str) {
+pub(super) fn lyric(db: &Db, id: i64, kind: StoredKind, text: &str) {
     let fmt = if text.starts_with('[') { "timed" } else { "plain" };
     db::lyrics::upsert(&db.writer(), id, kind, text, fmt).unwrap();
 }
@@ -74,7 +74,7 @@ fn lyrics_dump(db: &Db) -> (Vec<(String, String, String, String)>, BTreeMap<Stri
 }
 
 /// 読み込みで変わりうるものの全部（設定・DB・スキン・アイコン・立ち絵・一時の場所・背景）
-fn snap(p: &Pc) -> String {
+pub(super) fn snap(p: &Pc) -> String {
     format!(
         "app={:?}\nplaylists={:?}\nfolders={:?}\nfavorites={:?}\nmarks={:?}\nlyrics={:?}\nskins={:?}\nskins-staging={:?}\nicons={:?}\nicons-staging={:?}\navatars={:?}\navatars-staging={:?}\nbg={:?}",
         db::settings::get(&p.db, "app").unwrap(),
@@ -95,7 +95,7 @@ fn snap(p: &Pc) -> String {
 
 /// 書き出す側の PC：スキン2つ（sky-a を使っている）・手で入れたアイコン3枠（動く GIF・アプリのトレイを含む）・
 /// 歌詞（手動＋外部＋補正・外部だけ・補正だけ・B に無い曲）
-fn pc_a(tag: &str) -> (Pc, AppSettings) {
+pub(super) fn pc_a(tag: &str) -> (Pc, AppSettings) {
     let a = pc(tag);
     install_skin(&a.dirs, "sky-a", [40, 90, 200]);
     install_skin(&a.dirs, "sea-a", [20, 160, 120]);
@@ -120,8 +120,12 @@ fn pc_a(tag: &str) -> (Pc, AppSettings) {
 }
 
 /// 読み込む側の PC：別のスキン（使っている）・別の手のアイコン・歌詞（同じ曲に別の歌詞・B にだけある曲）
-fn pc_b(tag: &str) -> Pc {
-    let b = pc(tag);
+pub(super) fn pc_b(tag: &str) -> Pc {
+    fill_b(pc(tag))
+}
+
+/// v3.15.1：B の中身を入れる（DB がファイルの PC にも使う。起動の順を通すテストは、本物と同じくファイルの DB を閉じて開き直す）
+pub(super) fn fill_b(b: Pc) -> Pc {
     install_skin(&b.dirs, "old-b", [200, 60, 60]);
     let mut s = AppSettings::default();
     s.theme = "dark".into();
@@ -142,7 +146,7 @@ fn pc_b(tag: &str) -> Pc {
     b
 }
 
-fn export_a(tag: &str) -> (Pc, AppSettings, Vec<zip::Entry>) {
+pub(super) fn export_a(tag: &str) -> (Pc, AppSettings, Vec<zip::Entry>) {
     let (a, s) = pc_a(tag);
     let (entries, r) = export_entries(&a.db, &s, &a.bg, &a.dirs).unwrap();
     assert_eq!((r.skins, r.skins_skipped, r.icons, r.icons_skipped, r.lyrics, r.lyrics_skipped), (2, 0, 3, 0, 4, 0));
@@ -165,7 +169,7 @@ fn without(entries: &[zip::Entry], name: &str) -> Vec<zip::Entry> {
     entries.iter().filter(|e| e.name != name).cloned().collect()
 }
 
-fn plus(entries: &[zip::Entry], name: &str, data: Vec<u8>) -> Vec<zip::Entry> {
+pub(super) fn plus(entries: &[zip::Entry], name: &str, data: Vec<u8>) -> Vec<zip::Entry> {
     let mut v = entries.to_vec();
     v.push(zip::Entry { name: name.into(), data });
     v
@@ -516,7 +520,7 @@ fn failed_db_write_puts_everything_back() {
 }
 
 /// 本物の起動と同じ順（lib.rs の setup：データの置き場所の用意 → DB → 立ち絵の用意、runtime::startup：スキン・アイコンの一時の場所の片付け）
-fn start(p: &Pc) {
+pub(super) fn start(p: &Pc) {
     crate::prepare_data_dirs(&crate::data_paths(&p.base.join("data"))).unwrap();
     let mut s = store::load(&p.db);
     crate::start_avatars(&p.db, &p.dirs, false, &mut s);
@@ -586,7 +590,7 @@ fn an_interrupted_replace_is_recovered_at_start() {
     assert!(startup.contains("icons::start_clean_staging(&dirs(&state));") && !startup.contains("icons::clean_staging("));
     let pkg = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/skins/package.rs")).unwrap();
     let clean = &pkg[pkg.find("pub fn clean_staging(").unwrap()..];
-    assert!(clean.find("backup::recover_interrupted(dirs);").unwrap() < clean.find("remove_dir_all").unwrap());
+    assert!(clean.find("backup::recover_interrupted(dirs);").unwrap() < clean.find("swap::clean_staging(&dirs.staging);").unwrap());
 }
 
 /// この PC の置き場所がリンク（ジャンクション）なら、zip の不備とは別の種別で断り何も変えない（リンクの先も）
@@ -898,16 +902,20 @@ fn skins_are_limited_to_30() {
     assert_eq!(imp.report.skins, 30);
     drop(imp);
     assert_eq!(package::list(&c.dirs, VER).len(), 31);
-    // 書き出し：31 個あれば zip を作らずに断る。取り込みは 31 個目もできる（上限を足していない）
-    for id in ids(30) {
-        install_skin(&c.dirs, &format!("x-{id}"), [6, 6, 6]);
+    // v3.15.1：取り込みも 30 個まで（3.15.0 は 31 個目も取り込めた）。31 個目の新しい id は断り、何も入れない
+    let (_, staged) = package::inspect_bytes(&skin_zip_bytes("x-new", [6, 6, 6]), &c.dirs, VER).unwrap();
+    assert_eq!(package::commit(&staged, &c.dirs, VER).err().unwrap().kind, ErrorKind::SkinLimit);
+    assert!(!c.dirs.skins.join("x-new").exists());
+    // 書き出し：31 個あれば zip を作らずに断る（3.15.0 までの版で取り込んだ・手で置いたなど、取り込みの上限の前から 31 個以上ある PC）
+    for id in ids(3) {
+        fs::create_dir_all(c.dirs.skins.join(format!("x-{id}"))).unwrap();
     }
     let dest = c.base.join("too-many.zip");
-    let e = export(&c.db, &store::load(&c.db), &c.bg, &c.dirs, &dest).err().expect("exported 60 skins");
+    let e = export(&c.db, &store::load(&c.db), &c.bg, &c.dirs, &dest).err().expect("exported 33 skins");
     assert_eq!(e.kind, ErrorKind::SettingsTooManySkins, "{}", e.detail);
     assert!(!dest.exists());
     // 30 個に減らせば書ける
-    for id in ids(30) {
+    for id in ids(3) {
         package::delete(&c.dirs, &format!("x-{id}")).unwrap();
     }
     assert_eq!(export(&c.db, &store::load(&c.db), &c.bg, &c.dirs, &dest).unwrap().skins, 30);
@@ -1004,20 +1012,54 @@ fn a_failed_rollback_is_reported() {
     assert!(ja.lines().any(|l| l.starts_with("  settings_too_many_skins: \"") && l.contains("30 個")));
 }
 
-/// 検査 2 回目 N3'：v3.15.0 で足した断りの種別は、画面へ返す前に詳しいところ（英語の内部の文・DB の文）を外す（ログには残す）。
-/// 3.14.0 からの種別は、今までどおり詳しいところを出す。窓口（書き出し・読み込み）の両方がこれを通す
+/// 検査 2 回目 N3'（v3.15.0）：断りの種別は、画面へ返す前に詳しいところ（英語の内部の文・DB の文）を外す（ログには残す）。
+/// v3.15.1（3.15.0 の検査2）：3.15.0 で足した 7 種別だけでなく、3.14.0 までの種別（`settings_avatars_invalid` など）も全部。
+/// 書き出し・読み込みが返しうる種別を洗い出して並べ、どれも日本語の文（ja.ts）があり、詳しいところが空になること。
+/// 本物の道（壊れた zip・無いファイル・立ち絵の不備・大きすぎる書き出し）で作ったエラーでも見る。窓口（書き出し・読み込み）の両方がこれを通す
 #[test]
-fn new_refusals_show_only_the_message() {
-    for k in QUIET_KINDS {
-        let e = for_screen(AppError::new(k, "not put back: skins; first failure: Database: no such table"));
+fn every_refusal_shows_only_the_message() {
+    let ja = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../src/messages/ja.ts")).unwrap();
+    let reachable = [
+        // 3.14.0 までの種別（v3.15.1 で足した）
+        ErrorKind::UnsupportedFormat,
+        ErrorKind::FileNotFound,
+        ErrorKind::AccessDenied,
+        ErrorKind::Database,
+        ErrorKind::Other,
+        ErrorKind::SettingsAvatarsInvalid,
+        ErrorKind::SettingsAvatarsFolder,
+        ErrorKind::SettingsTooLarge,
+        // 3.15.0 で足した種別（前から空にしていた）
+        ErrorKind::SettingsSkinsInvalid,
+        ErrorKind::SettingsSkinsFolder,
+        ErrorKind::SettingsIconsInvalid,
+        ErrorKind::SettingsIconsFolder,
+        ErrorKind::SettingsLyricsInvalid,
+        ErrorKind::SettingsTooManySkins,
+        ErrorKind::SettingsRollbackFailed,
+        ErrorKind::SettingsZipIsSkin,
+    ];
+    for k in reachable {
+        let e = for_screen(AppError::new(k, "settings.json is broken: expected value at line 1 column 1"));
         assert_eq!((e.kind, e.detail.as_str()), (k, ""), "{k:?}");
+        let code = serde_json::to_value(k).unwrap();
+        assert!(ja.contains(&format!("  {}: \"", code.as_str().unwrap())), "no Japanese text for {k:?}");
     }
-    for k in [ErrorKind::SettingsAvatarsInvalid, ErrorKind::SettingsAvatarsFolder, ErrorKind::SettingsTooLarge, ErrorKind::UnsupportedFormat] {
-        assert_eq!(for_screen(AppError::new(k, "x")).detail, "x", "{k:?}");
-    }
-    // 取り違えの2つは、もともと詳しいところが空
-    for k in [ErrorKind::SettingsZipIsSkin] {
-        assert!(!QUIET_KINDS.contains(&k));
+    // 本物の道で作ったエラー（詳しいところに英語の文・パスが入る）も、通すと日本語の文だけになる
+    let b = pc_b("screen-b");
+    let mut real = vec![];
+    real.push(import_full(&b.db, &b.base.join("no-such.zip"), &b.bg, &b.dirs).err().unwrap());
+    let broken = b.base.join("broken.zip");
+    zip::write(&mut fs::File::create(&broken).unwrap(), &[zip::Entry { name: "manifest.json".into(), data: b"{".to_vec() }, zip::Entry { name: "settings.json".into(), data: b"{}".to_vec() }]).unwrap();
+    real.push(import_full(&b.db, &broken, &b.bg, &b.dirs).err().unwrap());
+    let (_a, _, good) = export_a("screen-a");
+    real.push(import_entries(&b.db, &plus(&good, "avatars/zzzz/playing.png", vec![1]), &b.bg, &b.dirs).err().unwrap());
+    real.push(check_fits(&good, 10, 4096).err().unwrap());
+    let kinds: Vec<ErrorKind> = real.iter().map(|e| e.kind).collect();
+    assert_eq!(kinds, vec![ErrorKind::FileNotFound, ErrorKind::UnsupportedFormat, ErrorKind::SettingsAvatarsInvalid, ErrorKind::SettingsTooLarge]);
+    for e in real {
+        assert!(!e.detail.is_empty(), "{:?}", e.kind);
+        assert_eq!(for_screen(e).detail, "");
     }
     let cmd = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/commands/settings.rs")).unwrap();
     let exp = &cmd[cmd.find("pub async fn settings_export(").unwrap()..cmd.find("pub async fn settings_import(").unwrap()];
@@ -1038,9 +1080,10 @@ fn only_skin_folders_are_counted() {
     fs::create_dir_all(&outside).unwrap();
     let linked = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(a.dirs.skins.join("linked")).arg(&outside).output().map(|o| o.status.success()).unwrap_or(false);
     println!("junction made: {linked}");
-    // 30 個（どれも読めないフォルダ）＋ファイル＋リンク：書ける（読めない 30 個は入れずに数える）
+    // 30 個（どれも読めないフォルダ）＋ファイル＋リンク：書ける（読めない 30 個は入れずに数える。
+    // v3.15.1：リンクのスキンも「入れなかった」に数える。数（30 個まで）には入れない）
     let r = skin_zip::export_entries(&a.dirs, zip::MAX_ZIP_BYTES, VER).unwrap();
-    assert_eq!((r.count, r.skipped), (0, 30));
+    assert_eq!((r.count, r.skipped), (0, if linked { 31 } else { 30 }));
     // フォルダが 31 個なら断る（読めないものも数える。作者の決定どおり）
     fs::create_dir_all(a.dirs.skins.join("d30")).unwrap();
     assert_eq!(skin_zip::export_entries(&a.dirs, zip::MAX_ZIP_BYTES, VER).err().unwrap().kind, ErrorKind::SettingsTooManySkins);

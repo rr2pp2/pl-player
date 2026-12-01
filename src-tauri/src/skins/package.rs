@@ -29,6 +29,11 @@ pub struct AssetInfo {
 struct InfoFile {
     version: u32,
     assets: BTreeMap<String, AssetInfo>,
+    /// v3.15.1：取り込むたび（「＋ zip を取り込む…」・設定の読み込みの入れ替え）に変わる印（確かめのときの一時の場所の印）。
+    /// 画面の画像の URL に版として付ける（`Installed::rev`）。3.15.0 までに取り込んだスキンには無い（そのときは info.json の更新時刻と大きさ）。
+    /// 3.15.0 までの版は知らない項目を読み飛ばすので、版（`INFO_VERSION`）は上げない
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stamp: Option<String>,
 }
 
 const INFO_VERSION: u32 = 1;
@@ -44,6 +49,10 @@ pub struct AssetRef {
     pub width: u32,
     pub height: u32,
     pub animated: bool,
+    /// v3.15.1：スキンの画像の版（取り込み・入れ替えのたびに変わる）。画面は URL に `?v=` で付けて、同じ id で中身の違うスキンが入っても
+    /// 前の絵を出さない（`src\ipc\events.ts` の `fileUrl`）。追加した立ち絵は差し替えるたびにファイルの名前が変わるので None
+    #[serde(default)]
+    pub rev: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
@@ -103,6 +112,8 @@ pub struct SkinSummary {
     pub preview: Option<String>,
     /// 読めないときのエラーの種別（消すことだけできる）
     pub broken: Option<ErrorKind>,
+    /// v3.15.1：見本の画像の版（`AssetRef::rev` と同じ。既定のスキン・読めないスキンは None）
+    pub rev: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -180,6 +191,8 @@ pub struct Installed {
     pub manifest_bytes: Vec<u8>,
     pub roles: BTreeMap<String, Role>,
     pub assets: BTreeMap<String, AssetInfo>,
+    /// v3.15.1：このスキンの画像の版（`InfoFile::stamp`。無ければ info.json の更新時刻と大きさ）。取り込み・入れ替えのたびに変わる
+    pub rev: String,
 }
 
 /// v3.15.0：`skins\` の中を作る（`commit`）・消す（`delete`）・書き出す（`export`・設定のバックアップ）・丸ごと置き換える
@@ -303,7 +316,15 @@ pub fn inspect_zip(zip_path: &Path, dirs: &Dirs, app_version: &str) -> AppResult
         }
         Err(e) => return Err(e),
     };
-    inspect_bytes(&bytes, dirs, app_version)
+    let (insp, staged) = inspect_bytes(&bytes, dirs, app_version)?;
+    // v3.15.1：もう 30 個入っていて、新しい id なら、確認の画面を出す前に断る（同じ id は確認の画面で今までどおり知らせる）
+    if !insp.conflict {
+        if let Err(e) = check_room(dirs, &insp.id) {
+            discard(&staged);
+            return Err(e);
+        }
+    }
+    Ok((insp, staged))
 }
 
 /// v3.15.0：選んだ zip が設定のバックアップだったとき（「設定」→「アプリ」の「読み込む…」から開くよう、画面の文だけで知らせる。詳しいところは無い）
@@ -488,7 +509,7 @@ pub(crate) fn inspect_bytes_unguarded(bytes: &[u8], dirs: &Dirs, app_version: &s
             };
             infos.insert(p.clone(), AssetInfo { image: c.info.clone(), still });
         }
-        let info = InfoFile { version: INFO_VERSION, assets: infos.clone() };
+        let info = InfoFile { version: INFO_VERSION, assets: infos.clone(), stamp: Some(token.clone()) };
         write_new(&dir, INFO_FILE, &serde_json::to_vec_pretty(&info)?)?;
         Ok(infos)
     };
@@ -582,7 +603,56 @@ pub(crate) fn write_new(dir: &Path, rel: &str, data: &[u8]) -> AppResult<()> {
     Ok(())
 }
 
-/// 確認が済んだスキンを正式の場所（skins\<id>）へ移す。同じ id があれば上書きしない
+/// v3.15.1：`skins\` の中身の数え方（スキンの取り込みの上限と、設定のバックアップの書き出しで同じものを使う）
+#[derive(Debug, Default)]
+pub(crate) struct InstalledCount {
+    /// スキン：スキンの id の形の名前のフォルダ（リンクでないもの。名前の順）。読めないスキンも入る（一覧に出て、消せるので）
+    pub ids: Vec<String>,
+    /// スキンの id の形の名前の、リンク（シンボリックリンク・ジャンクション）の数。スキンとしては数えない（一覧から消せないため。
+    /// 3.15.0 の検査 2 回目 N4）が、設定のバックアップの書き出しでは「入れなかった」に数えて知らせる（3.15.0 の検査3）
+    pub links: usize,
+}
+
+/// `skins\` の中を数える（無ければ 0。同じ形の名前のファイルは数えない）
+pub(crate) fn count_installed(dirs: &Dirs) -> std::io::Result<InstalledCount> {
+    let rd = match fs::read_dir(&dirs.skins) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(InstalledCount::default()),
+        Err(e) => return Err(e),
+    };
+    let mut out = InstalledCount::default();
+    for e in rd.flatten() {
+        let Some(name) = e.file_name().to_str().map(|s| s.to_string()) else { continue };
+        if !names::valid_id(&name) {
+            continue;
+        }
+        match fs::symlink_metadata(e.path()) {
+            Ok(m) if is_reparse(&m) => out.links += 1,
+            Ok(m) if m.is_dir() => out.ids.push(name),
+            _ => {}
+        }
+    }
+    out.ids.sort();
+    Ok(out)
+}
+
+/// v3.15.1：新しい id のスキンを入れる余地があるか。入っているスキンが `limits::MAX_SKINS`（設定の zip と同じ 30）個あれば、
+/// 新しい id は断る（`SkinLimit`。画面には日本語の文だけを出す）。同じ id の入れ替え（もう入っている id）は数が増えないので見ない
+/// （取り込みでは、同じ id は今までどおり `SkinIdExists` で断る）。3.15.0 までは取り込みに上限が無く、31 個以上になると設定の zip を書き出せなかった
+pub(crate) fn check_room(dirs: &Dirs, id: &str) -> AppResult<()> {
+    if fs::symlink_metadata(dirs.skins.join(id)).is_ok() {
+        return Ok(());
+    }
+    let n = count_installed(dirs).map(|c| c.ids.len()).unwrap_or(0);
+    if n >= limits::MAX_SKINS {
+        tracing::warn!("skin import refused: {n} skins are installed (max {})", limits::MAX_SKINS);
+        return Err(AppError::new(ErrorKind::SkinLimit, String::new()));
+    }
+    Ok(())
+}
+
+/// 確認が済んだスキンを正式の場所（skins\<id>）へ移す。同じ id があれば上書きしない。
+/// v3.15.1：新しい id で、もう `limits::MAX_SKINS` 個入っていれば断る（`check_room`。確かめたあとに設定の読み込みで増えたときのため、鍵の中でも見る）
 pub fn commit(staged: &Staged, dirs: &Dirs, app_version: &str) -> AppResult<SkinSummary> {
     let _f = files_lock();
     if !staged.dir.is_dir() {
@@ -592,6 +662,7 @@ pub fn commit(staged: &Staged, dirs: &Dirs, app_version: &str) -> AppResult<Skin
     if fs::symlink_metadata(&target).is_ok() {
         return Err(skin_error(ErrorKind::SkinIdExists, from_skin(&staged.id)));
     }
+    check_room(dirs, &staged.id)?;
     fs::create_dir_all(&dirs.skins).map_err(|e| AppError::from_io(&e, &dirs.skins))?;
     fs::rename(&staged.dir, &target).map_err(|e| AppError::from_io(&e, &target))?;
     match load(dirs, &staged.id, app_version) {
@@ -616,9 +687,8 @@ pub fn discard(staged: &Staged) {
 /// v3.15.0：設定の読み込みのスキンの入れ替えの途中で落ちていたら、消す前に前のスキンを戻す（`backup::recover_interrupted`）
 pub fn clean_staging(dirs: &Dirs) {
     backup::recover_interrupted(dirs);
-    if fs::symlink_metadata(&dirs.staging).map(|m| !is_reparse(&m)).unwrap_or(false) {
-        let _ = fs::remove_dir_all(&dirs.staging);
-    }
+    // v3.15.1：形の違う `replaced-…` は消さずに残す（settings::swap::clean_staging。リンクなら触らないのは今までと同じ）
+    crate::settings::swap::clean_staging(&dirs.staging);
 }
 
 /// 入っているスキンを読み、確かめる（起動のとき・適用のとき）。画像は復号せず、在ること・大きさ・頭のバイトを見る
@@ -644,6 +714,15 @@ fn load_unguarded(dirs: &Dirs, id: &str, app_version: &str) -> AppResult<Install
     if info.version != INFO_VERSION {
         return Err(broken("derived/info.json version".into()));
     }
+    // v3.15.1：画像の版。印が無い（3.15.0 までに取り込んだ）・形が違うときは、info.json の更新時刻と大きさ（取り込むたびに書き直すファイル）
+    let rev = match info.stamp.as_deref().filter(|t| valid_token(t)) {
+        Some(t) => t.to_string(),
+        None => {
+            let m = fs::metadata(&ipath).ok();
+            let nanos = m.as_ref().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_nanos()).unwrap_or(0);
+            format!("{:x}-{:x}", nanos, m.map(|m| m.len()).unwrap_or(0))
+        }
+    };
     let mut assets = BTreeMap::new();
     for (p, role) in &parsed.assets {
         let a = info.assets.get(p).ok_or_else(|| broken(format!("no info for {}", shown_name(p))))?;
@@ -666,7 +745,7 @@ fn load_unguarded(dirs: &Dirs, id: &str, app_version: &str) -> AppResult<Install
         }
         assets.insert(p.clone(), a.clone());
     }
-    Ok(Installed { dir, manifest: parsed.manifest, manifest_bytes, roles: parsed.assets, assets })
+    Ok(Installed { dir, manifest: parsed.manifest, manifest_bytes, roles: parsed.assets, assets, rev })
 }
 
 pub(crate) fn abs(dir: &Path, rel: &str) -> String {
@@ -687,6 +766,7 @@ impl Installed {
             width: a.image.width,
             height: a.image.height,
             animated: a.image.animated,
+            rev: Some(self.rev.clone()),
         })
     }
 
@@ -768,6 +848,7 @@ pub fn summary(inst: &Installed) -> SkinSummary {
         parts: parts_of(m, &inst.assets),
         preview,
         broken: None,
+        rev: Some(inst.rev.clone()),
     }
 }
 
@@ -783,6 +864,7 @@ pub fn builtin_summary() -> SkinSummary {
         parts: Parts::default(),
         preview: None,
         broken: None,
+        rev: None,
     }
 }
 

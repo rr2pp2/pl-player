@@ -26,6 +26,8 @@ export const shuffleState = (on: boolean | undefined): string => (on === undefin
 export interface AssetLike {
   path: string;
   still: string | null;
+  /** v3.15.1：スキンの画像の版（Rust の AssetRef.rev。URL に付ける）。無ければ付けない */
+  rev?: string | null;
 }
 export type IconTable = Record<string, Record<string, { dark: AssetLike | null; light: AssetLike | null }>>;
 
@@ -34,13 +36,24 @@ export type IconTable = Record<string, Record<string, { dark: AssetLike | null; 
  * テーマの画像は今のテーマ → もう片方。「動きを減らす」のときは、動く画像の最初の1コマ（still）だけを使う（動く本体は読まない）
  */
 export function pickIconPath(icons: IconTable | null | undefined, name: string, state: string, theme: string, reducedMotion: boolean): string | null {
+  return pickIconAsset(icons, name, state, theme, reducedMotion)?.path ?? null;
+}
+
+/** v3.15.1：pickIconPath と同じ選び方で、パスとその画像の版（rev。URL に付ける）を返す */
+export function pickIconAsset(
+  icons: IconTable | null | undefined,
+  name: string,
+  state: string,
+  theme: string,
+  reducedMotion: boolean,
+): { path: string; rev: string | null } | null {
   const states = icons?.[name];
   if (!states) return null;
   const t = states[state] ?? states.default;
   if (!t) return null;
   const a = theme === "light" ? t.light ?? t.dark : t.dark ?? t.light;
   if (!a) return null;
-  return reducedMotion && a.still ? a.still : a.path;
+  return { path: reducedMotion && a.still ? a.still : a.path, rev: a.rev ?? null };
 }
 
 /** v3.11.0：手で入れたアイコン（Rust が確かめたもの。Dark・Light 共通） */
@@ -63,6 +76,7 @@ export const SKIN_FALLBACK: Readonly<Record<string, string>> = { IconShufflePlay
  * 手のアイコンはその状態の枠だけを見る（状態のあるアイコンに default の枠は無い）。無ければスキンの選び方（pickIconPath）。
  * v3.12.0：スキンに絵が無く SKIN_FALLBACK にある名前は、代わりのアイコンの default の絵（スキンの選び方と同じテーマの順）を見る。
  * rev は手のアイコンのときだけ（ファイルの名前が同じまま入れ直すので、URL に付けて読み直す）。
+ * v3.15.1：スキンのアイコンも、その画像の版（Rust が付けた rev）を返す（同じ id で中身の違うスキンが入っても読み直す）。
  * セーフモードの間は、呼び出し側が手のアイコンもスキンも渡さない
  */
 export function pickLayeredIcon(
@@ -76,8 +90,7 @@ export function pickLayeredIcon(
   const m = manual?.[name]?.[state];
   if (m) return { path: reducedMotion && m.still ? m.still : m.path, rev: m.rev };
   const fallback = SKIN_FALLBACK[name];
-  const p = pickIconPath(icons, name, state, theme, reducedMotion) ?? (fallback ? pickIconPath(icons, fallback, "default", theme, reducedMotion) : null);
-  return p ? { path: p, rev: null } : null;
+  return pickIconAsset(icons, name, state, theme, reducedMotion) ?? (fallback ? pickIconAsset(icons, fallback, "default", theme, reducedMotion) : null);
 }
 
 /** URL に入れ直しの印を付ける（asset プロトコルは問い合わせの部分を読まないので、ファイルはそのまま。画面の読み直しだけが起きる） */

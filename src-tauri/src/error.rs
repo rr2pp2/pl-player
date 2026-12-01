@@ -151,6 +151,9 @@ pub enum ErrorKind {
     SkinZipIsSettings,
     /// 設定の読み込み（v3.15.0）：選んだ zip はスキンの zip（`skin.json` がいちばん上か、ただ1つのフォルダの中にあり、設定の目印が無い）。何も変えていない
     SettingsZipIsSkin,
+    /// 着せ替えの取り込み（v3.15.1）：もうスキンが 30 個（`skins::limits::MAX_SKINS`。設定の zip と同じ）入っているので、新しい id のスキンを入れなかった。
+    /// 何も入れていない（同じ id の入れ替えは数が増えないので、この種別では断らない）
+    SkinLimit,
     /// 上のどれにも当たらないもの（入力の誤りなど）
     Other,
 }
@@ -276,6 +279,16 @@ mod tests {
             ErrorKind::SettingsAvatarsInvalid,
             ErrorKind::SettingsAvatarsFolder,
             ErrorKind::SettingsTooLarge,
+            ErrorKind::SettingsSkinsInvalid,
+            ErrorKind::SettingsSkinsFolder,
+            ErrorKind::SettingsIconsInvalid,
+            ErrorKind::SettingsIconsFolder,
+            ErrorKind::SettingsLyricsInvalid,
+            ErrorKind::SettingsTooManySkins,
+            ErrorKind::SettingsRollbackFailed,
+            ErrorKind::SkinZipIsSettings,
+            ErrorKind::SettingsZipIsSkin,
+            ErrorKind::SkinLimit,
             ErrorKind::Other,
         ] {
             let code = serde_json::to_value(k).unwrap();

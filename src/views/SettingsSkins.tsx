@@ -21,7 +21,8 @@ import { manualIconCount } from "../skins/iconSlots";
 const BUILTIN = "builtin:default";
 
 function Preview(props: { x: SkinSummary }) {
-  const url = fileUrl(props.x.preview);
+  // v3.15.1：見本の画像の版を URL に付ける（同じ id で中身の違うスキンが入っても前の絵を出さない）
+  const url = fileUrl(props.x.preview, props.x.rev);
   const [bad, setBad] = useState(false);
   return (
     <div className={"skin-preview" + (props.x.builtin ? " default" : "")} aria-hidden="true">

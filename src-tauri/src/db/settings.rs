@@ -14,7 +14,12 @@ pub fn get(db: &Db, key: &str) -> AppResult<Option<serde_json::Value>> {
 }
 
 pub fn set(db: &Db, key: &str, value: &serde_json::Value) -> AppResult<()> {
-    db.writer().execute(
+    set_in(&db.writer(), key, value)
+}
+
+/// v3.15.1：`set` を、渡された接続（設定の読み込みのトランザクション）で書く
+pub fn set_in(conn: &rusqlite::Connection, key: &str, value: &serde_json::Value) -> AppResult<()> {
+    conn.execute(
         "INSERT INTO settings (key, value) VALUES (?1, ?2)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value",
         params![key, serde_json::to_string(value)?],

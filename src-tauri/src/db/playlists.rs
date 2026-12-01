@@ -40,12 +40,24 @@ pub fn list(db: &Db) -> AppResult<Vec<Playlist>> {
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
 
+/// v3.15.1：プレイリストの名前（作った順。設定の読み込みのトランザクションの中で、同じ名前があるかを見る）
+pub fn names_in(conn: &rusqlite::Connection) -> AppResult<Vec<String>> {
+    let mut stmt = conn.prepare("SELECT name FROM playlists ORDER BY sort_order, id")?;
+    let rows = stmt.query_map([], |r| r.get(0))?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
 pub fn create(db: &Db, name: &str) -> AppResult<i64> {
+    let conn = db.writer();
+    create_in(&conn, name)
+}
+
+/// v3.15.1：`create` の中身（呼び出し側のトランザクションの中で書く）
+pub fn create_in(conn: &rusqlite::Connection, name: &str) -> AppResult<i64> {
     let name = name.trim();
     if name.is_empty() {
         return Err(AppError::other("empty playlist name"));
     }
-    let conn = db.writer();
     let next: i64 = conn.query_row(
         "SELECT COALESCE(MAX(sort_order), 0) + 1 FROM playlists",
         [],
@@ -76,19 +88,25 @@ pub fn delete(db: &Db, id: i64) -> AppResult<()> {
 pub fn add_tracks(db: &Db, id: i64, track_ids: &[i64]) -> AppResult<()> {
     let mut conn = db.writer();
     let tx = conn.transaction()?;
-    let mut pos: i64 = tx.query_row(
+    add_tracks_in(&tx, id, track_ids)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// v3.15.1：`add_tracks` の中身（呼び出し側のトランザクションの中で書く）
+pub fn add_tracks_in(conn: &rusqlite::Connection, id: i64, track_ids: &[i64]) -> AppResult<()> {
+    let mut pos: i64 = conn.query_row(
         "SELECT COALESCE(MAX(position), -1) + 1 FROM playlist_items WHERE playlist_id = ?1",
         [id],
         |r| r.get(0),
     )?;
     for t in track_ids {
-        tx.execute(
+        conn.execute(
             "INSERT INTO playlist_items (playlist_id, position, track_id) VALUES (?1, ?2, ?3)",
             params![id, pos, t],
         )?;
         pos += 1;
     }
-    tx.commit()?;
     Ok(())
 }
 
