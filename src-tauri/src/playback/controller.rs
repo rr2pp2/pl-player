@@ -13,6 +13,7 @@ use super::order::{build_order, next_pos, prev_pos, Repeat, Rng};
 use super::output_control::{OutRuntime, OutputsView};
 use super::outputs::{self, Mode, OutputsDoc};
 use super::queue::Queue;
+use crate::audio::cable_hold::{CableHold, HoldStates};
 use crate::audio::{AudioEngine, Command, Event, SLOTS};
 use crate::db::{self, tracks::Track, Db};
 use crate::error::{AppError, ErrorKind};
@@ -105,6 +106,12 @@ pub(super) struct Inner {
     pub(super) mode: Mode,
     /// 枠ごとの、音声スレッドが知らせた今の状態
     pub(super) out_rt: [OutRuntime; SLOTS],
+    /// v3.16.0：枠ごとの、仮想ケーブルを開いたままにしている様子（開いたままにする役が知らせたもの）
+    pub(super) cables: HoldStates,
+    /// v3.16.0：遅れを測って「この値を入れる」をした、開いたままの流れの番号。枠の番号ではなく流れの番号で持つ
+    /// （番号は二度と使わず、同じデバイスの流れは枠を入れ替えても同じ番号のため）。今の流れの番号がここに無ければ
+    /// 「入っている遅らせ量が外れているかもしれない」（output_control.rs の `cable_flags`）。今の流れに無い番号は捨てる
+    pub(super) cable_measured: Vec<u64>,
     pub(super) rng: Rng,
     /// 再生できない曲が続いたときに止めるための数
     pub(super) consecutive_failures: usize,
@@ -114,6 +121,8 @@ pub(super) struct Inner {
 pub struct Controller {
     pub(super) db: Arc<Db>,
     pub(super) engine: AudioEngine,
+    /// v3.16.0：オンの仮想ケーブルの両端を開いたままにする役（audio\cable_hold.rs）
+    pub(super) cables: CableHold,
     inner: Mutex<Inner>,
     listeners: Listeners,
 }
@@ -153,6 +162,11 @@ impl Controller {
         let mode = outputs::load_mode(&db);
         let volume = out_doc.master.get(mode);
         let engine = AudioEngine::start(out_doc.specs(), out_doc.gains(mode, saved.muted));
+        // v3.16.0：仮想ケーブルを開いたままにする役。様子の知らせは、下の通知を受けるスレッドで受ける（役のスレッドは待たせない）
+        let (hold_tx, hold_rx) = crossbeam_channel::unbounded::<HoldStates>();
+        let cables = CableHold::start(out_doc.specs(), move |s| {
+            let _ = hold_tx.send(s);
+        });
         let queue_ids = db::queue::load(&db).unwrap_or_default();
         let mut rng = Rng::from_time();
         let ctx = saved.context.clone();
@@ -162,6 +176,7 @@ impl Controller {
         let c = Arc::new(Self {
             db,
             engine,
+            cables,
             inner: Mutex::new(Inner {
                 context: ctx,
                 order,
@@ -179,21 +194,37 @@ impl Controller {
                 outputs: out_doc,
                 mode,
                 out_rt: Default::default(),
+                cables: Default::default(),
+                cable_measured: Vec::new(),
                 rng,
                 consecutive_failures: 0,
                 last_saved: Instant::now(),
             }),
             listeners: Listeners::default(),
         });
-        // 通知を受けるスレッド
+        // 通知を受けるスレッド（音声スレッドの通知と、v3.16.0 の仮想ケーブルを開いたままにする役の知らせ）
         let weak = Arc::downgrade(&c);
         let events = c.engine.events();
         std::thread::Builder::new()
             .name("pl-playback".into())
             .spawn(move || {
-                while let Ok(ev) = events.recv() {
-                    let Some(c) = weak.upgrade() else { break };
-                    c.on_event(ev);
+                let mut holds = hold_rx;
+                loop {
+                    crossbeam_channel::select! {
+                        recv(events) -> ev => {
+                            let Ok(ev) = ev else { break };
+                            let Some(c) = weak.upgrade() else { break };
+                            c.on_event(ev);
+                        }
+                        recv(holds) -> h => match h {
+                            Ok(h) => {
+                                let Some(c) = weak.upgrade() else { break };
+                                c.on_cable_holds(h);
+                            }
+                            // 役のスレッドが終わった：もう待たない
+                            Err(_) => holds = crossbeam_channel::never(),
+                        },
+                    }
                 }
             })
             .expect("spawn playback thread");
@@ -533,6 +564,7 @@ impl Controller {
 
     pub fn notify_devices_changed(&self) {
         self.engine.notify_devices_changed();
+        self.cables.devices_changed();
     }
 
     // ---------------- キュー ----------------

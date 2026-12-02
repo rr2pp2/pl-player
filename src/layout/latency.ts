@@ -5,10 +5,14 @@
 // - 測るのは曲を止めているときだけ。流している間は押せず、理由を吹き出し（と、プルダウンでは文字）で出す
 // - 合わせ方は「いちばん遅く届く出力に揃える」：入れる値＝「測れた出力の届くまでの遅れの最大 − その出力の遅れ」（Rust が計算する）
 // - 測れなかった出力は「測れませんでした」と理由つきで出し、値は入れない（その出力だけ）。色だけで伝えない（必ず文字）
+// - v3.16.0：PL Player がオンの仮想ケーブルの両端を開いたままにする（Rust の audio\cable_hold.rs）。開いたままの流れを開き直したあと
+//   （起動・出力先のオン）、今の流れで測って「この値を入れる」をするまでは、測り直しを促す（remeasureNotice）
 import type { CaptureSource, LatencyAbort, LatencyFail, LatencyReport, LatencyRow, LatencySetup, OutputsView, OutputStatus } from "../ipc/types";
 
 export const LATENCY_TEXT = {
   button: "遅れを測る…",
+  /** v3.16.0：測り直しを促しているときの入口のボタン（色だけで伝えないよう、名前も変える） */
+  buttonAgain: "遅れを測り直す…",
   title: "遅れを測る",
   /** 測る前の断り */
   caution: "クリック音が配信・録画に乗るので、止めてから測ってください。",
@@ -16,10 +20,17 @@ export const LATENCY_TEXT = {
   how: "オンの出力先それぞれに短いクリック音を鳴らして録り、届くまでの遅れを測ります（通常は約 6 秒。デバイスを開くのに時間がかかると、長くて 15 秒ほど）。いちばん遅く届く出力先に揃える値を出します（早く届く出力先を遅らせます）。今の遅らせ量は、測るときには使いません。",
   /** 測れる範囲（仕様 2.3 ） */
   scope: "測れるのは Windows がデバイスへ渡すところまでです。機器の中の遅れ（USB の先・HDMI の先・Bluetooth）は入りません。",
-  /** 仮想ケーブルの遅れは変わる（仕様 13.3） */
-  // 2026-11-19 の実機の確かめ：OBS の録画の中のずれ 4.8ms に対し、アプリの値は 10ms（出口を別に開き直して測るため）
+  /** 仮想ケーブルの遅れが変わるとき（仕様 13.3） */
+  // 2026-12-02 の実機の確かめ：遅れは仮想ケーブルの入口と出口が動き出した順で 10〜34ms と変わり、両方が動き続けている間は
+  // 測る流れを何度開き直しても 0.5ms 以内でそろった（30 分・265 回）。両方を開いたままにしたあとで OBS が出口を開いても変わらなかった。
+  // 入口を開き直す（PL Player の起動し直し・出力先のオフ→オン）と変わる。そこで v3.16.0 から両端を開いたままにする（audio\cable_hold.rs）
+  // 検査1回目の1：言い切れるのは「組み合わせで変わる」までなので「変わることがあります」。開いたままにしている文（cableHeld）は、
+  // 実際に開いたままにしている仮想ケーブルがあるときだけ出す（仮想ケーブルが無い人・出口を開けなかった人には事実と違うため）
   cable:
-    "仮想ケーブルの遅れは、OBS を起動し直すと変わることがあります。そのときは測り直してください。OBS を開いたままで測るのが本番に近くなりますが、それでも OBS が受け取る遅れとは数ミリ秒ずれることがあります（だいたいの値です）。",
+    "仮想ケーブルの遅れは、PL Player を起動し直したり、出力先をオンにし直したりすると変わることがあります。そのときは測り直してください。",
+  /** v3.16.0：開いたままにしている仮想ケーブルがあるときだけ出す（anyCableHeld） */
+  cableHeld:
+    "PL Player は、オンにした仮想ケーブルの入口と出口を開いたままにしています。そのため、OBS などを開き直しても仮想ケーブルの遅れは変わりません。開いたままにしているので、Windows の「マイクを使っています」の表示に PL Player が出ます（窓を閉じてタスクトレイにいる間も出ます）。",
   measuring: "測っています…（通常は約 6 秒。クリック音が鳴ります。「やめる」でいつでもやめられます）",
   apply: "この値を入れる",
   retry: "測り直す",
@@ -30,6 +41,27 @@ export const LATENCY_TEXT = {
 export const LATENCY_PLAYING = "曲を流している間は測れません（一時停止か停止をしてから押してください）";
 /** 鳴らせるオンの出力先が2つ未満のときの、押せない理由 */
 export const LATENCY_NOT_ENOUGH = "鳴らせるオンの出力先が2つ以上あるときに測れます（揃える相手が要るため）";
+
+/** v3.16.0：測り直しを促す文 */
+export const LATENCY_REMEASURE =
+  "仮想ケーブルの遅れは、PL Player を起動し直したり出力先をオンにし直したりすると変わることがあります。今の遅らせ量が合っていないかもしれないので、測り直してください。";
+
+/** v3.16.0：PL Player が両端を開いたままにしている、オンの仮想ケーブルがあるか（小窓の cableHeld の文を出すか） */
+export function anyCableHeld(v: Pick<OutputsView, "slots">): boolean {
+  return v.slots.some((s) => s !== null && s !== undefined && s.on && s.cableHeld);
+}
+
+/**
+ * v3.16.0：測り直しを促すか。促すなら文（促さないなら null）。
+ * 鳴らせるオンの出力先が2つ以上あり、そのどれかが「開いたままの流れを開いてから、測って入れていない仮想ケーブル」のとき。
+ * 鳴らせる出力先が1つ以下なら促さない（揃える相手がいない＝遅らせ量が要らず、測ることもできないため）
+ */
+export function remeasureNotice(v: Pick<OutputsView, "slots">): string | null {
+  // 鳴らせるオンの出力先の拾い方は latencyBlocked と同じ
+  const sounding = v.slots.filter((s) => s !== null && s !== undefined && s.on && s.status === "ok");
+  if (sounding.length < 2) return null;
+  return sounding.some((s) => s?.cableStale === true) ? LATENCY_REMEASURE : null;
+}
 
 /** 入口のボタン・「測る」を押せるか。押せないときは理由（押せるなら null） */
 export function latencyBlocked(v: Pick<OutputsView, "slots">, playing: boolean): string | null {
@@ -116,10 +148,28 @@ export function latencyRowModel(r: LatencyRow): LatencyRowModel {
   return { ...base, arrival, fill: `${r.fillMs} ミリ秒${now}`, note: null, failed: false };
 }
 
-/** 「この値を入れる」で送るもの（値がある出力だけ） */
-export function applyItems(rep: LatencyReport): { slot: number; deviceId: string | null; delayMs: number }[] {
+/** 「この値を入れる」で送るもの（値がある出力だけ）。v3.16.0：開いたままの流れの番号も送り返す（測り直しを促すのをやめるため） */
+export function applyItems(rep: LatencyReport): { slot: number; deviceId: string | null; delayMs: number; holdEpoch: number | null }[] {
   if (rep.abort) return [];
-  return rep.rows.filter((r) => r.measured && r.fillMs !== null).map((r) => ({ slot: r.slot, deviceId: r.deviceId, delayMs: r.fillMs as number }));
+  return rep.rows
+    .filter((r) => r.measured && r.fillMs !== null)
+    .map((r) => ({ slot: r.slot, deviceId: r.deviceId, delayMs: r.fillMs as number, holdEpoch: r.holdEpoch ?? null }));
+}
+
+/** v3.16.0（検査1回目の2）：入れた値のうち、測っている間に仮想ケーブルが開き直された枠があるときに添える文 */
+export const LATENCY_HOLD_CHANGED = "測っている間に仮想ケーブルが開き直されたので、測り直しのお知らせは消えません。もう一度測ってください。";
+
+/**
+ * 「この値を入れる」のあとに出す文。`done` は Rust が実際に入れた枠の番号。
+ * 入れた枠に「測っている間に仮想ケーブルが開き直された」行があれば、そのことを添える（入れても促しが消えないため）
+ */
+export function appliedText(rep: LatencyReport, done: number[]): string {
+  const items = applyItems(rep);
+  if (done.length === 0) return "測ってから出力先のデバイスが変わったので、入れませんでした。測り直してください。";
+  const skipped = items.length - done.length;
+  let t = `遅らせ量を入れました（${done.length} 個の出力先）。` + (skipped > 0 ? `デバイスが変わった ${skipped} 個には入れていません。` : "");
+  if (rep.rows.some((r) => r.holdChanged && done.includes(r.slot))) t += LATENCY_HOLD_CHANGED;
+  return t;
 }
 
 /** 結果の下に添える文 */

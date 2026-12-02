@@ -3207,6 +3207,12 @@ img.skin-icon {
 .latency-reason {
   overflow-wrap: anywhere;
 }
+/* v3.16.0：測り直しを促す文（出力のプルダウン。ボタンの上）。注意の色にはしない（鳴らせないわけではないため）。文字の色は今のまま（--c-primary）で太字 */
+.latency-again {
+  font-size: var(--fs-small);
+  font-weight: 700;
+  overflow-wrap: anywhere;
+}
 .latency-body {
   display: flex;
   flex-direction: column;

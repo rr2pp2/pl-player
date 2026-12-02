@@ -863,17 +863,29 @@ mod tests {
             warmup_ms: num("PL_LATENCY_WARMUP_MS", tuning::WARMUP_MS),
             plan_ahead_ms: num("PL_LATENCY_PLAN_AHEAD_MS", tuning::PLAN_AHEAD_MS),
         };
-        let runs = num("PL_LATENCY_RUNS", 3).clamp(1, 20);
-        println!("遅れを測る診断：{opts:?}・{runs} 回・クリック {} 回・{}ms おき・窓 -{}〜+{}ms", tuning::CLICK_COUNT, tuning::CLICK_INTERVAL_MS, tuning::LOOK_BEFORE_MS, tuning::LOOK_AFTER_MS);
+        let runs = num("PL_LATENCY_RUNS", 3).clamp(1, 500);
+        // 2026-12 の見直し：`PL_LATENCY_HOLD` に名前の一部を | で並べると、そのデバイスを無音の流れで開いたままにしてから測る
+        // （`probe::hold`）。`PL_LATENCY_HOLD_WAIT_MS` は開いてから測り始めるまで、`PL_LATENCY_GAP_MS` は回と回のあいだ
+        let holds: Vec<cpal::Stream> = env("PL_LATENCY_HOLD")
+            .map(|v| v.split('|').map(|s| crate::audio::latency::probe::hold(s.trim())).collect())
+            .unwrap_or_default();
+        let hold_wait = num("PL_LATENCY_HOLD_WAIT_MS", 0);
+        let gap = num("PL_LATENCY_GAP_MS", 500);
+        let since = Instant::now();
+        println!("遅れを測る診断：{opts:?}・{runs} 回・クリック {} 回・{}ms おき・窓 -{}〜+{}ms・開いたままにする流れ {} 本", tuning::CLICK_COUNT, tuning::CLICK_INTERVAL_MS, tuning::LOOK_BEFORE_MS, tuning::LOOK_AFTER_MS, holds.len());
+        if !holds.is_empty() {
+            std::thread::sleep(Duration::from_millis(hold_wait));
+        }
         for r in 0..runs {
             let started = Instant::now();
             let diags = measure_with(&targets, &|| None, opts).expect("やめていない");
             let fills = fill_values(&diags.iter().map(|d| d.outcome.as_ref().ok().map(|m| m.arrival_ms)).collect::<Vec<_>>());
-            println!("== {} 回目（{:.1} 秒）", r + 1, started.elapsed().as_secs_f64());
+            println!("== {} 回目（{:.1} 秒・始めから {:.1} 秒）", r + 1, started.elapsed().as_secs_f64(), since.elapsed().as_secs_f64());
             for (i, d) in diags.iter().enumerate() {
                 println!("{}：入れる値 {:?}｜{}", labels[i], fills[i], diag_line(d));
             }
-            std::thread::sleep(Duration::from_millis(500));
+            std::thread::sleep(Duration::from_millis(gap));
         }
+        drop(holds);
     }
 }

@@ -3,6 +3,9 @@
 //       出力ごとに「届くまでの遅れ」と「入れる値」（または「測れませんでした：理由」） → 「この値を入れる」で遅らせ量に入れる
 // - 測るのは曲を止めているときだけ。流している間は入口も「測る」も押せず、理由を出す（吹き出しと文字）。測る途中で流し始めたら Rust がやめる
 // - 小窓を閉じる（Esc・外を押す・閉じる）と、測っている途中ならやめる
+// - v3.16.0：仮想ケーブルの開いたままの流れを開き直したあと（起動・出力先のオン）は、入口のボタンで測り直しを促す（remeasureNotice）。
+//   名前を「遅れを測り直す…」にして目立つ形にし（色だけで伝えない）、プルダウンでは文も出す。ミキサーは見出しの高さ（32px）が
+//   決まっていて文の行を足せないので、吹き出しと読み上げで伝える
 // - 決まり（文・入れる値の出し方）は src\layout\latency.ts。測る・計算は Rust（commands\latency.rs・audio\latency）
 import { useEffect, useId, useRef, useState } from "react";
 import { api } from "../ipc/commands";
@@ -15,6 +18,8 @@ import { Modal } from "../components/Modal";
 import { Tip } from "../components/Tip";
 import {
   ABORT_TEXT,
+  anyCableHeld,
+  appliedText,
   applyItems,
   captureChoices,
   captureName,
@@ -23,6 +28,7 @@ import {
   selectedCapture,
   latencyBlocked,
   latencyRowModel,
+  remeasureNotice,
   reportNotes,
   skipText,
 } from "./latency";
@@ -41,23 +47,36 @@ const nextRun = () => (runSeq = Math.max(runSeq + 1, Date.now() * 1000));
 
 /**
  * 入口のボタン。押せないとき（流している・鳴らせる出力先が2つ未満）は aria-disabled にして、理由を吹き出しで出す。
- * `showReason` なら、理由をボタンの下に文字でも出す（プルダウンのように幅があるところ）
+ * `showReason` なら、理由をボタンの下に文字でも出す（プルダウンのように幅があるところ）。
+ * v3.16.0：測り直しを促すとき（remeasureNotice）は、名前を「遅れを測り直す…」にして主のボタンの形にし、
+ * `showReason` ならその文をボタンの上に文字で、そうでなければ吹き出しで出す
  */
 export function LatencyButton(props: { onOpen?: () => void; showReason?: boolean; className?: string }) {
   const v = useStore(outputs);
   const pb = useStore(playback);
   const blocked = latencyBlocked(v, pb.status === "playing");
+  const again = remeasureNotice(v);
   const reasonId = useId();
+  const againId = useId();
   // 理由を文字でも出すとき（プルダウン）は、その見える文をボタンの aria-describedby で指し、吹き出しの読み上げ用の文は付けない
   // （同じ理由を2回読ませない）。文字で出さないとき（ミキサー）は、吹き出しの読み上げ用の文で伝える
   const visibleReason = props.showReason === true && blocked !== null;
+  const visibleAgain = props.showReason === true && again !== null;
+  // 検査1回目の5：プルダウンでは促しの文を見える文字で出すので、吹き出しには入れない（同じ文を2か所に出さない）
+  const tip = [visibleAgain ? null : again, blocked].filter((t) => t !== null).join("") || null;
+  const describedBy = [visibleAgain ? againId : null, visibleReason ? reasonId : null].filter((t) => t !== null).join(" ") || undefined;
   return (
     <>
-      <Tip text={blocked} delay={300} className="inline" describe={blocked !== null && !visibleReason}>
+      {visibleAgain ? (
+        <span id={againId} className="latency-again">
+          {again}
+        </span>
+      ) : null}
+      <Tip text={tip} delay={300} className="inline" describe={tip !== null && props.showReason !== true}>
         <button
-          className={"btn " + (props.className ?? "")}
+          className={"btn " + (again !== null && blocked === null ? "primary " : "") + (props.className ?? "")}
           aria-disabled={blocked ? true : undefined}
-          aria-describedby={visibleReason ? reasonId : undefined}
+          aria-describedby={describedBy}
           aria-haspopup="dialog"
           onClick={() => {
             if (blocked) return;
@@ -65,7 +84,7 @@ export function LatencyButton(props: { onOpen?: () => void; showReason?: boolean
             dialogOpen.set(true);
           }}
         >
-          {LATENCY_TEXT.button}
+          {again !== null ? LATENCY_TEXT.buttonAgain : LATENCY_TEXT.button}
         </button>
       </Tip>
       {visibleReason ? (
@@ -163,12 +182,7 @@ function LatencyDialog(props: { onClose: () => void }) {
       .then(
         (done) => {
           if (!alive.current) return;
-          const skipped = items.length - done.length;
-          setApplied(
-            done.length === 0
-              ? "測ってから出力先のデバイスが変わったので、入れませんでした。測り直してください。"
-              : `遅らせ量を入れました（${done.length} 個の出力先）。` + (skipped > 0 ? `デバイスが変わった ${skipped} 個には入れていません。` : ""),
-          );
+          setApplied(appliedText(report, done));
         },
         (e) => notify({ level: "error", error: e }),
       )
@@ -188,6 +202,8 @@ function LatencyDialog(props: { onClose: () => void }) {
         {LATENCY_TEXT.how}
       </p>
       <p className="hint-text latency-p">{LATENCY_TEXT.scope}</p>
+      {/* v3.16.0：開いたままにしている文は、実際に開いたままにしている仮想ケーブルがあるときだけ（検査1回目の1） */}
+      {anyCableHeld(v) ? <p className="hint-text latency-p">{LATENCY_TEXT.cableHeld}</p> : null}
       <p className="hint-text latency-p">{LATENCY_TEXT.cable}</p>
     </>
   );

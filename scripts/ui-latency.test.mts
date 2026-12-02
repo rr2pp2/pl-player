@@ -3,6 +3,7 @@
 //   - 結果の1行に出すもの（届くまでの遅れ・入れる値・測れませんでした：理由）、「この値を入れる」で送るもの
 //   - 録る所の選び方（自動の印・選び直しだけを送る）
 //   - 理由の文が Rust の種類と1対1（足し忘れが無い）・画面の組み立て（ボタン2か所・小窓・閉じたらやめる）
+//   - v3.16.0：仮想ケーブルを開いたままにする流れを開き直したあとの、測り直しの促し（remeasureNotice・入口のボタン）
 // 走らせ方（プロジェクトのフォルダで。依存は要らない。Node 24 の型の取り外しで .ts をそのまま読む）：
 //   node --test scripts/ui-latency.test.mts
 // 例の名前は架空。実在の曲名・アーティスト名・機器の製品名・ユーザー名は入れない。
@@ -11,6 +12,8 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import {
   ABORT_TEXT,
+  anyCableHeld,
+  appliedText,
   applyItems,
   captureChoices,
   captureFromKey,
@@ -19,12 +22,15 @@ import {
   captureOptions,
   FAIL_TEXT,
   LATENCY_NOT_ENOUGH,
+  LATENCY_HOLD_CHANGED,
   LATENCY_PLAYING,
+  LATENCY_REMEASURE,
   LATENCY_TEXT,
   latencyBlocked,
   latencyRowModel,
   LOOPBACK_LABEL,
   msText,
+  remeasureNotice,
   reportNotes,
   selectedCapture,
   skipText,
@@ -48,6 +54,8 @@ function slot(n: number, o: Partial<OutputSlotView> = {}): OutputSlotView {
     followMaster: true,
     status: "ok",
     reason: null,
+    cableHeld: false,
+    cableStale: false,
     ...o,
   };
 }
@@ -66,6 +74,8 @@ function row(o: Partial<LatencyRow> = {}): LatencyRow {
     fillMs: 33,
     delayMs: 0,
     fail: null,
+    holdEpoch: null,
+    holdChanged: false,
     ...o,
   };
 }
@@ -119,13 +129,14 @@ test("「この値を入れる」で送るのは、値のある出力だけ（�
     abort: null,
     rows: [
       row({ slot: 0, deviceId: "dev-0", fillMs: 33 }),
-      row({ slot: 1, deviceId: null, fillMs: 0 }),
-      row({ slot: 2, deviceId: "dev-2", fail: "weak", arrivalMs: null, fillMs: null }),
+      row({ slot: 1, deviceId: null, fillMs: 0, holdEpoch: 7 }),
+      row({ slot: 2, deviceId: "dev-2", fail: "weak", arrivalMs: null, fillMs: null, holdEpoch: 9 }),
     ],
   };
+  // v3.16.0：開いたままの流れの番号も送り返す（無ければ null）
   assert.deepEqual(applyItems(rep), [
-    { slot: 0, deviceId: "dev-0", delayMs: 33 },
-    { slot: 1, deviceId: null, delayMs: 0 },
+    { slot: 0, deviceId: "dev-0", delayMs: 33, holdEpoch: null },
+    { slot: 1, deviceId: null, delayMs: 0, holdEpoch: 7 },
   ]);
   assert.deepEqual(reportNotes(rep), ["測れなかった出力先は揃える相手に入っていません。その出力先の遅らせ量は変えません。"]);
   assert.deepEqual(applyItems({ ...rep, abort: "playing" }), []);
@@ -210,7 +221,16 @@ test("文言：測る前の断り・測れる範囲・仮想ケーブルの注�
   assert.equal(LATENCY_TEXT.caution, "クリック音が配信・録画に乗るので、止めてから測ってください。");
   assert.match(LATENCY_TEXT.scope, /Windows がデバイスへ渡すところまで/);
   assert.match(LATENCY_TEXT.scope, /USB の先・HDMI の先・Bluetooth/);
-  assert.match(LATENCY_TEXT.cable, /OBS を起動し直すと変わることがあります/);
+  // v3.16.0（2026-12-02 の実機の確かめ）：起動し直し／オンにし直しで「変わることがある」（組み合わせで変わるので言い切らない。検査1回目の1）。
+  // 開いたままにしている文（OBS などを開き直しても変わらない・マイクの表示に出る・トレイにいる間も）は cableHeld に分け、
+  // 開いたままの仮想ケーブルがあるときだけ出す。「OBS を開いたままで測る」「数ミリ秒ずれる」は書かない（もう当たらない）
+  assert.match(LATENCY_TEXT.cable, /PL Player を起動し直したり、出力先をオンにし直したりすると変わることがあります。そのときは測り直してください。/);
+  assert.ok(!/開いたまま|マイク/.test(LATENCY_TEXT.cable), LATENCY_TEXT.cable);
+  assert.match(LATENCY_TEXT.cableHeld, /入口と出口を開いたままにしています/);
+  assert.match(LATENCY_TEXT.cableHeld, /OBS などを開き直しても仮想ケーブルの遅れは変わりません/);
+  assert.match(LATENCY_TEXT.cableHeld, /「マイクを使っています」の表示に PL Player が出ます（窓を閉じてタスクトレイにいる間も出ます）/);
+  for (const t of [LATENCY_TEXT.cable, LATENCY_TEXT.cableHeld, LATENCY_REMEASURE])
+    assert.ok(!/OBS を開いたままで測る|数ミリ秒ずれる|だいたいの値|すると変わります/.test(t), t);
   assert.equal(LATENCY_TEXT.apply, "この値を入れる");
   assert.match(LATENCY_TEXT.how, /いちばん遅く届く出力先に揃える/);
   assert.match(LATENCY_TEXT.how, /今の遅らせ量は、測るときには使いません/);
@@ -282,6 +302,7 @@ test("公開リポジトリ：遅れを測る部分に、作者の機器の製�
     "src-tauri/src/audio/latency/run.rs",
     "src-tauri/src/audio/latency/detect.rs",
     "src-tauri/src/commands/latency.rs",
+    "src-tauri/src/audio/cable_hold.rs",
     "scripts/ui-latency.test.mts",
   ];
   // 利用者のホームのパスを書いていないか（この検査の文そのものに当たらないよう、つないで作る）。
@@ -297,10 +318,98 @@ test("公開リポジトリ：遅れを測る部分に、作者の機器の製�
 test("プルダウンで押せない理由を文字でも出すときは、その見える文を aria-describedby で指し、吹き出しの読み上げ用の文は付けない（2回読ませない）", () => {
   const dlg = read("src/layout/LatencyDialog.tsx");
   assert.match(dlg, /const visibleReason = props\.showReason === true && blocked !== null;/);
-  assert.match(dlg, /<Tip text=\{blocked\} delay=\{300\} className="inline" describe=\{blocked !== null && !visibleReason\}>/);
-  assert.match(dlg, /aria-describedby=\{visibleReason \? reasonId : undefined\}/);
+  // v3.16.0：測り直しの文も同じ扱い（プルダウンでは見える文を指し、ミキサーでは吹き出しの読み上げ用の文で伝える）
+  assert.match(dlg, /const visibleAgain = props\.showReason === true && again !== null;/);
+  assert.match(dlg, /<Tip text=\{tip\} delay=\{300\} className="inline" describe=\{tip !== null && props\.showReason !== true\}>/);
+  assert.match(dlg, /const describedBy = \[visibleAgain \? againId : null, visibleReason \? reasonId : null\]/);
+  assert.match(dlg, /aria-describedby=\{describedBy\}/);
   assert.match(dlg, /<span id=\{reasonId\} className="hint-text latency-reason">/);
+  assert.match(dlg, /<span id=\{againId\} className="latency-again">/);
   assert.ok(!/latency-reason" aria-hidden/.test(dlg));
+});
+
+test("v3.16.0：測り直しの促し。鳴らせるオンの出力先が2つ以上あり、どれかが「開き直してから測って入れていない仮想ケーブル」のときだけ", () => {
+  const cable = (o: Partial<OutputSlotView> = {}) => slot(1, { cableHeld: true, cableStale: true, ...o });
+  assert.equal(remeasureNotice({ slots: [slot(0), cable(), null] }), LATENCY_REMEASURE);
+  // 今の流れで測って入れた
+  assert.equal(remeasureNotice({ slots: [slot(0), cable({ cableStale: false }), null] }), null);
+  // 仮想ケーブルでない出力だけ
+  assert.equal(remeasureNotice({ slots: [slot(0), slot(1), slot(2)] }), null);
+  // 鳴らせる出力先が1つだけ（揃える相手がいない）・ほかが鳴らせない・仮想ケーブルがオフ
+  assert.equal(remeasureNotice({ slots: [null, cable(), null] }), null);
+  for (const st of ["disconnected", "unavailable", "duplicate"] as OutputStatus[]) {
+    assert.equal(remeasureNotice({ slots: [slot(0, { status: st }), cable(), null] }), null, st);
+  }
+  assert.equal(remeasureNotice({ slots: [slot(0), cable({ on: false, status: "off" }), slot(2)] }), null);
+  // 仮想ケーブルが2つで、片方だけ測り直しが要る
+  assert.equal(remeasureNotice({ slots: [slot(0), cable({ cableStale: false }), slot(2, { cableHeld: true, cableStale: true })] }), LATENCY_REMEASURE);
+  // 文：起動し直す・オンにし直すと変わる・測り直す
+  assert.match(LATENCY_REMEASURE, /PL Player を起動し直したり出力先をオンにし直したりすると変わることがあります/);
+  assert.match(LATENCY_REMEASURE, /測り直してください。$/);
+  assert.equal(LATENCY_TEXT.buttonAgain, "遅れを測り直す…");
+});
+
+test("v3.16.0（検査1回目の1）：小窓の「開いたままにしています」の文は、オンで両端を開いたままにしている仮想ケーブルがあるときだけ出す", () => {
+  assert.equal(anyCableHeld({ slots: [slot(0), slot(1, { cableHeld: true }), null] }), true);
+  assert.equal(anyCableHeld({ slots: [slot(0), slot(1), null] }), false, "仮想ケーブルが無い・出口を開けなかった");
+  assert.equal(anyCableHeld({ slots: [slot(0), slot(1, { cableHeld: true, on: false, status: "off" }), null] }), false, "オフ");
+  assert.equal(anyCableHeld({ slots: [null, null, null] }), false);
+  const dlg = read("src/layout/LatencyDialog.tsx");
+  assert.match(dlg, /\{anyCableHeld\(v\) \? <p className="hint-text latency-p">\{LATENCY_TEXT\.cableHeld\}<\/p> : null\}/);
+  assert.match(dlg, /<p className="hint-text latency-p">\{LATENCY_TEXT\.cable\}<\/p>/);
+});
+
+test("v3.16.0（検査1回目の2）：入れたあとの文。測っている間に仮想ケーブルが開き直された枠に入れたときは、促しが消えないことと測り直しを添える", () => {
+  const rep: LatencyReport = {
+    abort: null,
+    rows: [row({ slot: 0, fillMs: 10 }), row({ slot: 1, deviceId: "dev-1", fillMs: 0, holdChanged: true }), row({ slot: 2, measured: false, fillMs: null, holdChanged: false })],
+  };
+  assert.equal(appliedText(rep, [0, 1]), `遅らせ量を入れました（2 個の出力先）。${LATENCY_HOLD_CHANGED}`);
+  // 開き直された枠には入らなかった（デバイスが変わった）：添えない
+  assert.equal(appliedText(rep, [0]), "遅らせ量を入れました（1 個の出力先）。デバイスが変わった 1 個には入れていません。");
+  assert.equal(appliedText({ ...rep, rows: rep.rows.map((r) => ({ ...r, holdChanged: false })) }, [0, 1]), "遅らせ量を入れました（2 個の出力先）。");
+  assert.equal(appliedText(rep, []), "測ってから出力先のデバイスが変わったので、入れませんでした。測り直してください。");
+  assert.match(LATENCY_HOLD_CHANGED, /測っている間に仮想ケーブルが開き直された/);
+  assert.match(LATENCY_HOLD_CHANGED, /もう一度測ってください。$/);
+  assert.match(read("src/layout/LatencyDialog.tsx"), /setApplied\(appliedText\(report, done\)\);/);
+  // Rust の結果の行に、開き直された印がある
+  assert.match(read("src-tauri/src/commands/latency.rs"), /hold_changed: idx\.is_some\(\) && changed\.contains\(&s\.slot\),/);
+});
+
+test("v3.16.0：入口のボタン：促すときは名前を「遅れを測り直す…」に変え（色だけで伝えない）、押せるときは主のボタンの形。プルダウンでは文をボタンの上に出す", () => {
+  const dlg = read("src/layout/LatencyDialog.tsx");
+  assert.match(dlg, /const again = remeasureNotice\(v\);/);
+  assert.match(dlg, /\{again !== null \? LATENCY_TEXT\.buttonAgain : LATENCY_TEXT\.button\}/);
+  assert.match(dlg, /className=\{"btn " \+ \(again !== null && blocked === null \? "primary " : ""\) \+ \(props\.className \?\? ""\)\}/);
+  // プルダウン：文（ボタンの上）→ ボタン → 押せない理由（ボタンの下）
+  assert.ok(dlg.indexOf('className="latency-again"') < dlg.indexOf("<Tip text={tip}"));
+  assert.ok(dlg.indexOf("<Tip text={tip}") < dlg.indexOf('className="hint-text latency-reason"'));
+  // 検査1回目の5：プルダウンでは促しの文を見える文字で出すので、吹き出しには入れない（同じ文を2か所に出さない）
+  assert.match(dlg, /const tip = \[visibleAgain \? null : again, blocked\]/);
+  // 押せないときは何もしない（今までどおり）
+  assert.match(dlg, /if \(blocked\) return;\s*props\.onOpen\?\.\(\);\s*dialogOpen\.set\(true\);/);
+  const css = read("src/theme/base.css");
+  const at = css.indexOf(".latency-again {");
+  assert.ok(at >= 0);
+  const rule = css.slice(at, css.indexOf("}", at));
+  assert.match(rule, /font-weight: 700;/);
+  assert.match(rule, /overflow-wrap: anywhere;/);
+  assert.ok(!/--c-danger/.test(rule), "鳴らせないわけではないので注意の色にしない");
+});
+
+test("v3.16.0：Rust の組み立て：司令塔が開いたままにする役を持ち、枠の設定とデバイスの知らせを送る。測る前後で流れの番号を比べ、「この値を入れる」で確かめた印を付ける", () => {
+  const ctl = read("src-tauri/src/playback/controller.rs");
+  assert.match(ctl, /let cables = CableHold::start\(out_doc\.specs\(\), move \|s\| \{/);
+  assert.match(ctl, /self\.engine\.notify_devices_changed\(\);\s*self\.cables\.devices_changed\(\);/);
+  const oc = read("src-tauri/src/playback/output_control.rs");
+  assert.match(oc, /self\.engine\.send\(Command::SetOutputs\(i\.outputs\.specs\(\)\)\);[\s\S]{0,200}self\.cables\.set_outputs\(i\.outputs\.specs\(\)\);/);
+  const rs = read("src-tauri/src/commands/latency.rs");
+  assert.match(rs, /let after = controller\.measure_slots\(\);\s*let epochs = steady_epochs\(&slots, &after\);\s*let changed = changed_holds\(&slots, &after\);/);
+  assert.match(rs, /let applied = state\.controller\.output_set_delays\(&v\)\?;\s*state\.controller\.confirm_cable_measured\(&confirm_items\(&items, &applied\)\);/);
+  // 開いたままにする役：曲を開いていなくても開く（音声スレッドの ever_loaded に依らない）。ログに機器の名前を入れない
+  const hold = read("src-tauri/src/audio/cable_hold.rs");
+  assert.ok(!/ever_loaded/.test(hold));
+  for (const m of hold.matchAll(/tracing::\w+!\(([^;]*)\);/g)) assert.ok(!/name|pair\.(output|input)/.test(m[1]), m[1]);
 });
 
 test("実機の試し（2026-11-18）と診断（11-19）の直し：開いて 3 秒待ち（仮想ケーブルの出口の遅れが 1.3〜2.0 秒ごろに跳ぶことがある）、回ごとの狙いはその回の 200ms 前に決める。文は「通常は約 6 秒」", () => {

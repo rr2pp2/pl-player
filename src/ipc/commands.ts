@@ -184,8 +184,12 @@ export const api = {
     invoke<LatencyReport>("latency_measure", { run, choices }),
   /** やめる。run は latencyMeasure に渡した番号（まだ始まっていなくても、その測定に効く） */
   latencyCancel: (run: number) => invoke<void>("latency_cancel", { run }),
-  /** 遅らせ量にまとめて入れる。測ったときと同じデバイスの枠にだけ入る。入れた枠の番号を返す */
-  latencyApply: (items: { slot: number; deviceId: string | null; delayMs: number }[]) => invoke<number[]>("latency_apply", { items }),
+  /**
+   * 遅らせ量にまとめて入れる。測ったときと同じデバイスの枠にだけ入る。入れた枠の番号を返す。
+   * v3.16.0：holdEpoch（結果の行のもの）が今の開いたままの流れと同じ枠は、測り直しを促すのをやめる
+   */
+  latencyApply: (items: { slot: number; deviceId: string | null; delayMs: number; holdEpoch: number | null }[]) =>
+    invoke<number[]>("latency_apply", { items }),
 
   // 歌詞（v3）。曲ファイルには書き込まない
   getLyrics: (trackId: number) => invoke<LyricsPayload>("get_lyrics", { trackId }),

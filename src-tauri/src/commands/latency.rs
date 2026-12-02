@@ -5,7 +5,8 @@
 //!   測る処理は `spawn_blocking` の別スレッドで走らせ、画面のスレッドも音声スレッドも止めない。鍵は持たない
 //!   （司令塔の鍵は「流しているか」「枠の様子」を読む一瞬だけ。通知・コールバックは呼ばない）
 //! - `latency_cancel`：やめる（窓を閉じたときも）
-//! - `latency_apply`：「この値を入れる」。測ったときと同じデバイスの枠にだけ入れる
+//! - `latency_apply`：「この値を入れる」。測ったときと同じデバイスの枠にだけ入れる。
+//!   v3.16.0：測った間ずっと同じ「開いたままの仮想ケーブルの流れ」だった枠は、測り直しを促すのをやめる（`hold_epoch`）
 //!
 //! 外へは通信しない。測る間の音（クリック）は、測る出力と同じデバイスへ鳴らすだけ。
 
@@ -145,6 +146,12 @@ pub struct ReportRow {
     /// 測ったときの遅らせ量（ms）
     pub delay_ms: u32,
     pub fail: Option<FailCode>,
+    /// v3.16.0：測る前と後で同じだった、開いたままの仮想ケーブルの流れの番号（仮想ケーブルでない・開いたままでない・
+    /// 測る間に開き直した・測っていない行は null）。「この値を入れる」で送り返す
+    pub hold_epoch: Option<u64>,
+    /// v3.16.0（検査1回目の2）：測っている間に、この枠の開いたままの流れが開き直された（または新しく開いた・手放した）。
+    /// この値を入れても測り直しの促しは消えないので、画面がそのことを添える。測っていない行は false
+    pub hold_changed: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -200,7 +207,34 @@ fn plan_targets(slots: &[MeasureSlot], inputs: &[DeviceInfo], choices: &[Capture
         .collect()
 }
 
-fn report_rows(slots: &[MeasureSlot], planned: &[(usize, Target)], outcomes: Option<&[Result<latency::Measured, FailCode>]>) -> Vec<ReportRow> {
+/// v3.16.0：測る前と後で、開いたままの流れの番号が変わった枠（開き直した・新しく開いた・手放した）
+fn changed_holds(before: &[MeasureSlot], after: &[MeasureSlot]) -> Vec<usize> {
+    before
+        .iter()
+        .filter(|b| after.iter().find(|a| a.slot == b.slot).map(|a| a.hold_epoch) != Some(b.hold_epoch))
+        .map(|b| b.slot)
+        .collect()
+}
+
+/// v3.16.0：測る前と後の枠の様子から、測った間ずっと同じだった開いたままの流れの番号（枠ごと）
+fn steady_epochs(before: &[MeasureSlot], after: &[MeasureSlot]) -> Vec<(usize, u64)> {
+    before
+        .iter()
+        .filter_map(|b| {
+            let e = b.hold_epoch?;
+            let a = after.iter().find(|a| a.slot == b.slot)?;
+            (a.hold_epoch == Some(e) && a.device_id == b.device_id).then_some((b.slot, e))
+        })
+        .collect()
+}
+
+fn report_rows(
+    slots: &[MeasureSlot],
+    planned: &[(usize, Target)],
+    outcomes: Option<&[Result<latency::Measured, FailCode>]>,
+    epochs: &[(usize, u64)],
+    changed: &[usize],
+) -> Vec<ReportRow> {
     let arrivals: Vec<Option<f64>> =
         outcomes.map(|o| o.iter().map(|r| r.as_ref().ok().map(|m| m.arrival_ms)).collect()).unwrap_or_default();
     let fills = fill_values(&arrivals);
@@ -222,13 +256,15 @@ fn report_rows(slots: &[MeasureSlot], planned: &[(usize, Target)], outcomes: Opt
                 fill_ms: idx.and_then(|i| fills.get(i).copied().flatten()),
                 delay_ms: s.delay_ms,
                 fail: res.and_then(|r| r.as_ref().err().copied()),
+                hold_epoch: idx.and_then(|_| epochs.iter().find(|(slot, _)| *slot == s.slot).map(|(_, e)| *e)),
+                hold_changed: idx.is_some() && changed.contains(&s.slot),
             }
         })
         .collect()
 }
 
 fn aborted(slots: &[MeasureSlot], code: AbortCode) -> LatencyReport {
-    LatencyReport { abort: Some(code), rows: report_rows(slots, &[], None) }
+    LatencyReport { abort: Some(code), rows: report_rows(slots, &[], None, &[], &[]) }
 }
 
 fn check_choices(choices: &[CaptureChoice]) -> AppResult<()> {
@@ -290,7 +326,11 @@ pub async fn latency_measure(state: State<'_, AppState>, run: u64, choices: Vec<
                     tracing::info!("latency slot{slot} {kind} {:.0}Hz: {}", t.freq_hz, diag_line(d));
                 }
                 let outcomes: Vec<_> = diags.into_iter().map(|d| d.outcome).collect();
-                LatencyReport { abort: None, rows: report_rows(&slots, &planned, Some(&outcomes)) }
+                // v3.16.0：測る間に、開いたままの仮想ケーブルの流れが開き直されていないか（されていれば、その枠の値は今の流れのものでない）
+                let after = controller.measure_slots();
+                let epochs = steady_epochs(&slots, &after);
+                let changed = changed_holds(&slots, &after);
+                LatencyReport { abort: None, rows: report_rows(&slots, &planned, Some(&outcomes), &epochs, &changed) }
             }
             Ok(Err(Abort::Playing)) => aborted(&slots, AbortCode::Playing),
             Ok(Err(Abort::Cancelled)) => aborted(&slots, AbortCode::Cancelled),
@@ -318,16 +358,27 @@ pub struct ApplyItem {
     /// 測ったときのデバイスの設定（null は既定のデバイス）
     pub device_id: Option<String>,
     pub delay_ms: u32,
+    /// v3.16.0：結果の行の `holdEpoch`（無ければ null。3.15.1 までの形でも受ける）
+    #[serde(default)]
+    pub hold_epoch: Option<u64>,
 }
 
-/// 遅らせ量にまとめて入れる。入れた枠の番号を返す（測ってからデバイスが変わった枠には入れない）
+/// 「この値を入れる」で入れた枠のうち、開いたままの流れの番号があるもの（確かめた印を付ける候補）
+fn confirm_items(items: &[ApplyItem], applied: &[usize]) -> Vec<(usize, u64)> {
+    items.iter().filter(|i| applied.contains(&i.slot)).filter_map(|i| i.hold_epoch.map(|e| (i.slot, e))).collect()
+}
+
+/// 遅らせ量にまとめて入れる。入れた枠の番号を返す（測ってからデバイスが変わった枠には入れない）。
+/// v3.16.0：入れた枠のうち、測った間と今とで開いたままの仮想ケーブルの流れが同じものは、測り直しを促すのをやめる
 #[tauri::command]
 pub async fn latency_apply(state: State<'_, AppState>, items: Vec<ApplyItem>) -> AppResult<Vec<usize>> {
     if items.len() > crate::audio::SLOTS {
         return Err(AppError::new(ErrorKind::OutputInvalid, "too many items"));
     }
-    let v: Vec<(usize, Option<String>, u32)> = items.into_iter().map(|i| (i.slot, i.device_id, i.delay_ms)).collect();
-    state.controller.output_set_delays(&v)
+    let v: Vec<(usize, Option<String>, u32)> = items.iter().map(|i| (i.slot, i.device_id.clone(), i.delay_ms)).collect();
+    let applied = state.controller.output_set_delays(&v)?;
+    state.controller.confirm_cable_measured(&confirm_items(&items, &applied));
+    Ok(applied)
 }
 
 #[cfg(test)]
@@ -343,6 +394,7 @@ mod tests {
             name: name.into(),
             status,
             delay_ms,
+            hold_epoch: None,
         }
     }
 
@@ -387,19 +439,62 @@ mod tests {
         ];
         let planned = plan_targets(&slots, &[], &[]);
         let ok = |d: f64| Ok(Measured { arrival_ms: d, spread_ms: 0.3, hits: 6 });
-        let rows = report_rows(&slots, &planned, Some(&[ok(0.4), ok(33.4)]));
+        let rows = report_rows(&slots, &planned, Some(&[ok(0.4), ok(33.4)]), &[], &[]);
         assert_eq!(rows.len(), 3);
         assert_eq!((rows[0].fill_ms, rows[0].delay_ms, rows[0].measured), (Some(33), 5, true));
         assert_eq!((rows[1].fill_ms, rows[1].measured, rows[1].fail), (None, false, None));
         assert_eq!(rows[2].fill_ms, Some(0));
         // 片方が測れなかった：揃える相手がいないので、どちらにも入れる値を出さない。理由は行に
-        let rows = report_rows(&slots, &planned, Some(&[ok(0.4), Err(FailCode::NoSignal)]));
+        let rows = report_rows(&slots, &planned, Some(&[ok(0.4), Err(FailCode::NoSignal)]), &[], &[]);
         assert_eq!((rows[0].arrival_ms, rows[0].fill_ms), (Some(0.4), None));
         assert_eq!((rows[2].fail, rows[2].fill_ms), (Some(FailCode::NoSignal), None));
         // やめたとき：どの行も測っていない
         let a = aborted(&slots, AbortCode::Playing);
         assert_eq!(a.abort, Some(AbortCode::Playing));
         assert!(a.rows.iter().all(|r| !r.measured && r.fill_ms.is_none()));
+    }
+
+    /// v3.16.0：開いたままの流れの番号は、測る前と後で同じ（同じデバイスの設定）だった枠だけ。結果の行には、測った行にだけ付ける。
+    /// 「この値を入れる」では、入った枠で番号のあるものだけを確かめた印の候補にする
+    #[test]
+    fn hold_epochs_must_stay_the_same_while_measuring() {
+        let with = |s: MeasureSlot, e: Option<u64>| MeasureSlot { hold_epoch: e, ..s };
+        let before = [
+            with(slot(0, "ヘッドホン", OutputStatus::Ok, 0), None),
+            with(slot(1, "CABLE Input (仮想ケーブル)", OutputStatus::Ok, 0), Some(4)),
+            with(slot(2, "CABLE-B Input (仮想ケーブル B)", OutputStatus::Ok, 0), Some(6)),
+        ];
+        // 枠2は測る間に開き直した
+        let after = [before[0].clone(), before[1].clone(), with(slot(2, "CABLE-B Input (仮想ケーブル B)", OutputStatus::Ok, 0), Some(8))];
+        assert_eq!(steady_epochs(&before, &after), vec![(1, 4)]);
+        // デバイスを差し替えた（番号がたまたま同じでも採らない）
+        let mut swapped = after.clone();
+        swapped[1].device_id = Some("id-other".into());
+        assert_eq!(steady_epochs(&before, &swapped), vec![]);
+        // 結果の行：測った行にだけ番号。測らなかった行（オフ）には付けない
+        let slots = [before[0].clone(), with(slot(1, "CABLE Input (仮想ケーブル)", OutputStatus::Off, 0), Some(4)), before[2].clone()];
+        let planned = plan_targets(&slots, &[], &[]);
+        let ok = |d: f64| Ok(Measured { arrival_ms: d, spread_ms: 0.3, hits: 6 });
+        let rows = report_rows(&slots, &planned, Some(&[ok(0.4), ok(10.0)]), &[(1, 4), (2, 6)], &[1, 2]);
+        assert_eq!(rows.iter().map(|r| r.hold_epoch).collect::<Vec<_>>(), vec![None, None, Some(6)]);
+        // 開き直された印も、測った行にだけ（検査1回目の2）
+        assert_eq!(rows.iter().map(|r| r.hold_changed).collect::<Vec<_>>(), vec![false, false, true]);
+        // 開き直した・新しく開いた・手放した枠
+        let opened = [
+            with(slot(0, "ヘッドホン", OutputStatus::Ok, 0), Some(9)),
+            before[1].clone(),
+            with(slot(2, "CABLE-B Input (仮想ケーブル B)", OutputStatus::Ok, 0), None),
+        ];
+        assert_eq!(changed_holds(&before, &after), vec![2]);
+        assert_eq!(changed_holds(&before, &opened), vec![0, 2]);
+        assert_eq!(changed_holds(&before, &before), Vec::<usize>::new());
+        // 「この値を入れる」：入った枠（0 と 2）のうち番号のあるもの
+        let items: Vec<ApplyItem> = serde_json::from_str(
+            r#"[{"slot":0,"deviceId":"id-0","delayMs":10},{"slot":1,"deviceId":"id-1","delayMs":0,"holdEpoch":4},{"slot":2,"deviceId":"id-2","delayMs":0,"holdEpoch":6}]"#,
+        )
+        .unwrap();
+        assert_eq!(items[0].hold_epoch, None, "3.15.1 までの形（holdEpoch なし）も受ける");
+        assert_eq!(confirm_items(&items, &[0, 2]), vec![(2, 6)]);
     }
 
     /// 走っている間は2つ目を始めない。終われば（panic でも）次を始められる

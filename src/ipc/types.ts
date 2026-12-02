@@ -258,6 +258,10 @@ export interface OutputSlotView {
   followMaster: boolean;
   status: OutputStatus;
   reason: OutputUnavailableReason | null;
+  /** v3.16.0：仮想ケーブルで、PL Player が入口と出口の両方を開いたままにしている */
+  cableHeld: boolean;
+  /** v3.16.0：開いたままの流れを開いてから、遅れを測って「この値を入れる」をしていない（遅らせ量が外れているかもしれない） */
+  cableStale: boolean;
 }
 
 /** pl://outputs と outputsGet（変わるたびに全部） */
@@ -335,6 +339,10 @@ export interface LatencyRow {
   /** 測ったときの遅らせ量 */
   delayMs: number;
   fail: LatencyFail | null;
+  /** v3.16.0：測った間ずっと同じだった、開いたままの仮想ケーブルの流れの番号（無ければ null）。「この値を入れる」で送り返す */
+  holdEpoch: number | null;
+  /** v3.16.0：測っている間に、この枠の開いたままの流れが開き直された（入れても測り直しの促しは消えない） */
+  holdChanged: boolean;
 }
 
 export interface LatencyReport {
