@@ -348,6 +348,18 @@ export interface LatencyRow {
 export interface LatencyReport {
   abort: LatencyAbort | null;
   rows: LatencyRow[];
+  /** v3.16.1：測る前に、仮想ケーブルを開いたままにする役が開き終えるのを待ちきれなかった（入れても促しが残ったときに添える） */
+  holdUnsettled: boolean;
+}
+
+/** v3.16.1：「この値を入れる」の結果 */
+export interface LatencyApplyResult {
+  /** 入れた枠の番号（測ってからデバイスが変わった枠には入れない） */
+  applied: number[];
+  /** 入れた枠のうち、それでも測り直しを促す仮想ケーブルの枠（測り終えてから開き直された・測ったときはまだ開き終えていなかった） */
+  stale: number[];
+  /** v3.16.1（検査1回目の2）：入れる前に、仮想ケーブルを開いたままにする役を待ちきれなかった（そのときは促しを消さない） */
+  holdUnsettled: boolean;
 }
 
 /** メーター（約 33ms ごと）。枠3つの [左, 右] の最大（音量を掛けたあと・切り詰める前。1.0 がフルスケール）。dB への換算は画面側 */

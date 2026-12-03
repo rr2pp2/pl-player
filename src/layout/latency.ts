@@ -7,6 +7,8 @@
 // - 測れなかった出力は「測れませんでした」と理由つきで出し、値は入れない（その出力だけ）。色だけで伝えない（必ず文字）
 // - v3.16.0：PL Player がオンの仮想ケーブルの両端を開いたままにする（Rust の audio\cable_hold.rs）。開いたままの流れを開き直したあと
 //   （起動・出力先のオン）、今の流れで測って「この値を入れる」をするまでは、測り直しを促す（remeasureNotice）
+// - v3.16.1：入れても促しが残る仮想ケーブルがあるとき（測っている間・測り終えてから入れるまでの間に開き直された・
+//   PL Player が開き終える前に測った・入れるときに様子を確かめきれなかった）は、入れたあとの文にそのことを添える（appliedText）
 import type { CaptureSource, LatencyAbort, LatencyFail, LatencyReport, LatencyRow, LatencySetup, OutputsView, OutputStatus } from "../ipc/types";
 
 export const LATENCY_TEXT = {
@@ -17,7 +19,7 @@ export const LATENCY_TEXT = {
   /** 測る前の断り */
   caution: "クリック音が配信・録画に乗るので、止めてから測ってください。",
   quiet: "ほかのアプリの音も止めておくと測りやすくなります。",
-  how: "オンの出力先それぞれに短いクリック音を鳴らして録り、届くまでの遅れを測ります（通常は約 6 秒。デバイスを開くのに時間がかかると、長くて 15 秒ほど）。いちばん遅く届く出力先に揃える値を出します（早く届く出力先を遅らせます）。今の遅らせ量は、測るときには使いません。",
+  how: "オンの出力先それぞれに短いクリック音を鳴らして録り、届くまでの遅れを測ります（通常は約 6 秒。デバイスを開くのに時間がかかると、長くて 20 秒ほど）。いちばん遅く届く出力先に揃える値を出します（早く届く出力先を遅らせます）。今の遅らせ量は、測るときには使いません。",
   /** 測れる範囲（仕様 2.3 ） */
   scope: "測れるのは Windows がデバイスへ渡すところまでです。機器の中の遅れ（USB の先・HDMI の先・Bluetooth）は入りません。",
   /** 仮想ケーブルの遅れが変わるとき（仕様 13.3） */
@@ -33,6 +35,8 @@ export const LATENCY_TEXT = {
     "PL Player は、オンにした仮想ケーブルの入口と出口を開いたままにしています。そのため、OBS などを開き直しても仮想ケーブルの遅れは変わりません。開いたままにしているので、Windows の「マイクを使っています」の表示に PL Player が出ます（窓を閉じてタスクトレイにいる間も出ます）。",
   measuring: "測っています…（通常は約 6 秒。クリック音が鳴ります。「やめる」でいつでもやめられます）",
   apply: "この値を入れる",
+  /** v3.16.1（検査1回目の3）：「この値を入れる」に時間がかかっているとき（仮想ケーブルを開いたままにする役を待つ間。長くて 5 秒） */
+  applying: "遅らせ量を入れています…",
   retry: "測り直す",
   start: "測る",
 } as const;
@@ -158,18 +162,36 @@ export function applyItems(rep: LatencyReport): { slot: number; deviceId: string
 
 /** v3.16.0（検査1回目の2）：入れた値のうち、測っている間に仮想ケーブルが開き直された枠があるときに添える文 */
 export const LATENCY_HOLD_CHANGED = "測っている間に仮想ケーブルが開き直されたので、測り直しのお知らせは消えません。もう一度測ってください。";
+/** v3.16.1（B1）：測り終えてから「この値を入れる」までの間に開き直された（Rust が入れたあとも促すと返した）枠があるときに添える文 */
+export const LATENCY_HOLD_CHANGED_AFTER =
+  "測り終えてから入れるまでの間に仮想ケーブルが開き直されたので、測り直しのお知らせは消えません。もう一度測ってください。";
+/** v3.16.1（B2）：PL Player が仮想ケーブルを開き終えるのを待ちきれずに測り（起動直後など）、入れても促しが残ったときに添える文 */
+export const LATENCY_HOLD_NOT_READY =
+  "PL Player が仮想ケーブルを開き終える前に測ったので、測り直しのお知らせは消えません。もう一度測ってください。";
+/**
+ * v3.16.1（検査1回目の2）：入れるときに、PL Player が仮想ケーブルの様子を確かめきれず（開いたままにする役を待ちきれなかった）、
+ * 促しを消さなかった枠があるときに添える文。開き直されたとは限らないので「開き直された」とは言わない
+ */
+export const LATENCY_HOLD_UNCHECKED =
+  "入れるときに PL Player が仮想ケーブルの様子を確かめきれなかったので、測り直しのお知らせは消えません。もう一度測ってください。";
 
 /**
- * 「この値を入れる」のあとに出す文。`done` は Rust が実際に入れた枠の番号。
- * 入れた枠に「測っている間に仮想ケーブルが開き直された」行があれば、そのことを添える（入れても促しが消えないため）
+ * 「この値を入れる」のあとに出す文。`done` は Rust が実際に入れた枠の番号、`stale` は入れた枠のうち Rust が「それでも促す」と返した枠。
+ * 入れても促しが消えない仮想ケーブルがあれば、その理由を1つだけ添える（どれも「もう一度測る」なので重ねない）：
+ * 開き終える前に測った（結果の holdUnsettled）＞ 測っている間に開き直された（holdChanged の行）＞
+ * 入れるときに確かめきれなかった（`unchecked`＝入れた結果の holdUnsettled。印を付けていない）＞ 測り終えてから開き直された（stale の残り）
  */
-export function appliedText(rep: LatencyReport, done: number[]): string {
+export function appliedText(rep: LatencyReport, done: number[], stale: readonly number[] = [], unchecked = false): string {
   const items = applyItems(rep);
   if (done.length === 0) return "測ってから出力先のデバイスが変わったので、入れませんでした。測り直してください。";
   const skipped = items.length - done.length;
-  let t = `遅らせ量を入れました（${done.length} 個の出力先）。` + (skipped > 0 ? `デバイスが変わった ${skipped} 個には入れていません。` : "");
-  if (rep.rows.some((r) => r.holdChanged && done.includes(r.slot))) t += LATENCY_HOLD_CHANGED;
-  return t;
+  const t = `遅らせ量を入れました（${done.length} 個の出力先）。` + (skipped > 0 ? `デバイスが変わった ${skipped} 個には入れていません。` : "");
+  const during = rep.rows.filter((r) => r.holdChanged && done.includes(r.slot)).map((r) => r.slot);
+  const after = stale.filter((s) => done.includes(s) && !during.includes(s));
+  if (during.length === 0 && after.length === 0) return t;
+  if (rep.holdUnsettled === true) return t + LATENCY_HOLD_NOT_READY;
+  if (during.length > 0) return t + LATENCY_HOLD_CHANGED;
+  return t + (unchecked ? LATENCY_HOLD_UNCHECKED : LATENCY_HOLD_CHANGED_AFTER);
 }
 
 /** 結果の下に添える文 */

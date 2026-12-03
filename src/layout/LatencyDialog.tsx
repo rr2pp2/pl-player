@@ -6,6 +6,9 @@
 // - v3.16.0：仮想ケーブルの開いたままの流れを開き直したあと（起動・出力先のオン）は、入口のボタンで測り直しを促す（remeasureNotice）。
 //   名前を「遅れを測り直す…」にして目立つ形にし（色だけで伝えない）、プルダウンでは文も出す。ミキサーは見出しの高さ（32px）が
 //   決まっていて文の行を足せないので、吹き出しと読み上げで伝える
+// - v3.16.1：入れても促しが残る仮想ケーブルがあれば、入れたあとの文にその理由を添える（Rust が返す stale と、結果の holdUnsettled）。
+//   「この値を入れる」が APPLY_SLOW_MS より長くかかったら（Rust が開いたままにする役を待つ間。長くて 5 秒）、「入れています…」と出す
+//   （ふだんはすぐ終わるので、すぐには出さない。一瞬だけ出て消える揺れを作らない）
 // - 決まり（文・入れる値の出し方）は src\layout\latency.ts。測る・計算は Rust（commands\latency.rs・audio\latency）
 import { useEffect, useId, useRef, useState } from "react";
 import { api } from "../ipc/commands";
@@ -44,6 +47,9 @@ const picked: Record<string, string> = {};
  */
 let runSeq = 0;
 const nextRun = () => (runSeq = Math.max(runSeq + 1, Date.now() * 1000));
+
+/** v3.16.1（検査1回目の3）：「この値を入れる」がこれより長くかかったら「入れています…」を出す */
+const APPLY_SLOW_MS = 400;
 
 /**
  * 入口のボタン。押せないとき（流している・鳴らせる出力先が2つ未満）は aria-disabled にして、理由を吹き出しで出す。
@@ -106,6 +112,7 @@ function LatencyDialog(props: { onClose: () => void }) {
   const [choice, setChoice] = useState<Record<string, string>>({ ...picked });
   const [applied, setApplied] = useState<string | null>(null);
   const [busyApply, setBusyApply] = useState(false);
+  const [slowApply, setSlowApply] = useState(false);
   // 閉じたあとに届いた結果は使わない
   const alive = useRef(true);
   const measuring = useRef(false);
@@ -177,16 +184,22 @@ function LatencyDialog(props: { onClose: () => void }) {
     const items = applyItems(report);
     if (items.length === 0 || busyApply) return;
     setBusyApply(true);
+    const slow = setTimeout(() => alive.current && setSlowApply(true), APPLY_SLOW_MS);
     api
       .latencyApply(items)
       .then(
         (done) => {
           if (!alive.current) return;
-          setApplied(appliedText(report, done));
+          setApplied(appliedText(report, done.applied, done.stale, done.holdUnsettled));
         },
         (e) => notify({ level: "error", error: e }),
       )
-      .finally(() => alive.current && setBusyApply(false));
+      .finally(() => {
+        clearTimeout(slow);
+        if (!alive.current) return;
+        setBusyApply(false);
+        setSlowApply(false);
+      });
   };
 
   const pick = (name: string, value: string) => {
@@ -338,6 +351,10 @@ function LatencyDialog(props: { onClose: () => void }) {
         {applied ? (
           <p className="latency-p" role="status" aria-live="polite">
             {applied}
+          </p>
+        ) : slowApply ? (
+          <p className="latency-p" role="status" aria-live="polite">
+            {LATENCY_TEXT.applying}
           </p>
         ) : null}
       </>

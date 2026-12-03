@@ -19,6 +19,11 @@
 //! - 端を新しく開くたびに、その組の番号（`HoldState::epoch`）を新しくする。司令塔はこれで「入っている遅らせ量が外れているかもしれない」を決める
 //!   （`playback::output_control`）
 //!
+//! v3.16.1：様子の知らせ（`HoldReport`）には通し番号を付ける。遅れを測る前と「この値を入れる」の前に、司令塔は
+//! 役が受けた知らせを全部さばき終えるまで待つ（`CableHold::settle`・`wait_settled`。上限つき）。起動直後は役がまだ両端を
+//! 開き終えていないことがあり、そのまま測ると開いたままの流れに乗らない値になるため（検査2の「次でよい」の2）。
+//! 待っている間にまとめ中のデバイスの知らせがあれば、まとめを待たずにすぐさばく
+//!
 //! デバイスを開く・閉じる・一覧を引くのは全部、専用のスレッド（`pl-cable-hold`）。cpal の流れはこのスレッドで作って
 //! このスレッドで落とす（ほかのスレッドへ渡さないので、流れの Send に頼らない）。音声スレッドとも画面のスレッドとも鍵を共有しない。
 //! ログには機器の名前を入れない（枠の番号と端の種類だけ）。外へは通信しない。
@@ -45,6 +50,14 @@ pub struct HoldState {
 /// 枠ごとの様子。None はその枠が仮想ケーブルでない（オフ・空の枠・対になる録音デバイスが無い・見つからない）
 pub type HoldStates = [Option<HoldState>; SLOTS];
 
+/// v3.16.1：役から司令塔への知らせ。`seq` は知らせるたびに増える番号（1 から）。司令塔は、もう受けた番号より古い知らせを捨てる
+/// （`settle` の返事と、通知を受けるスレッドへの知らせの、二つの道で届くため）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct HoldReport {
+    pub seq: u64,
+    pub states: HoldStates,
+}
+
 /// 開いたままにする組（入口の出力デバイスの ID と、出口の録音デバイスの ID）
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Pair {
@@ -59,6 +72,8 @@ enum Msg {
     DevicesChanged,
     /// 流れが止まった（抜けた・形式が変わった）。`serial` は開いたときの番号
     StreamError { serial: u64 },
+    /// v3.16.1：ここまでの知らせを全部さばいたら、今の様子を返す（まとめ中のデバイスの知らせは、すぐさばく）
+    Settle(Sender<HoldReport>),
     Shutdown,
 }
 
@@ -249,11 +264,19 @@ impl<B: Backend> Keeper<B> {
 
 /// 開いたままにする役のスレッドの中身。知らせを受けて `Keeper` を動かし、枠ごとの様子が変わったら `report` で知らせる。
 /// デバイスの知らせは `DEVICE_NOTICE_DEBOUNCE_MS` まとめてから（抜き差しでは知らせが続けて来るため）。
+/// v3.16.1：`Settle` を受けたら、まとめ中のデバイスの知らせをすぐさばき、今の様子を `report` と同じ番号で返す。
 /// 部品（cpal・ドライバ）が panic しても、このスレッドは止めない（ログに残して次の知らせを待つ）。
 /// 終わる（`Shutdown`・通り道が閉じた）と、開いている流れを全部このスレッドで落とす
-fn run<B: Backend>(mut k: Keeper<B>, rx: Receiver<Msg>, mut report: impl FnMut(HoldStates)) {
+fn run<B: Backend>(mut k: Keeper<B>, rx: Receiver<Msg>, mut report: impl FnMut(HoldReport)) {
+    /// さばく中身
+    enum Step {
+        Outputs(OutputSpecs),
+        StreamError(u64),
+        Devices,
+    }
     let mut dirty_at: Option<Instant> = None;
     let mut last: Option<HoldStates> = None;
+    let mut seq: u64 = 0;
     loop {
         let msg = match dirty_at {
             Some(at) => match rx.recv_timeout(at.saturating_duration_since(Instant::now())) {
@@ -266,33 +289,63 @@ fn run<B: Backend>(mut k: Keeper<B>, rx: Receiver<Msg>, mut report: impl FnMut(H
                 Err(_) => break,
             },
         };
-        let msg = match msg {
+        let (step, reply) = match msg {
             Some(Msg::Shutdown) => break,
             Some(Msg::DevicesChanged) => {
                 dirty_at = Some(Instant::now() + Duration::from_millis(tuning::DEVICE_NOTICE_DEBOUNCE_MS));
                 continue;
             }
-            Some(m) => Some(m),
+            Some(Msg::Outputs(o)) => (Some(Step::Outputs(o)), None),
+            Some(Msg::StreamError { serial }) => (Some(Step::StreamError(serial)), None),
+            // まとめ中のデバイスの知らせがあれば、待たずにここでさばく（さばけば、もう時刻では見に行かない）
+            Some(Msg::Settle(tx)) => (dirty_at.take().map(|_| Step::Devices), Some(tx)),
             None => {
                 dirty_at = None;
-                None
+                (Some(Step::Devices), None)
             }
         };
-        let step = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match msg {
-            Some(Msg::Outputs(o)) => k.set_outputs(o),
-            Some(Msg::StreamError { serial }) => k.stream_error(serial),
-            _ => k.devices_changed(),
-        }));
-        if step.is_err() {
-            tracing::error!("cable hold: a component panicked");
+        if let Some(step) = step {
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match step {
+                Step::Outputs(o) => k.set_outputs(o),
+                Step::StreamError(serial) => k.stream_error(serial),
+                Step::Devices => k.devices_changed(),
+            }));
+            if r.is_err() {
+                tracing::error!("cable hold: a component panicked");
+            }
         }
         let s = k.states();
         if last != Some(s) {
             last = Some(s);
-            report(s);
+            seq += 1;
+            report(HoldReport { seq, states: s });
+        }
+        if let Some(tx) = reply {
+            // 待つ側がもう待っていなくても（上限を過ぎた）構わない
+            let _ = tx.send(HoldReport { seq, states: s });
         }
     }
 }
+
+/// v3.16.1：`CableHold::settle` の返事を、上限つきで待つ。`stop` が true を返したら（やめた・流し始めた）待つのをやめる。
+/// 返事が来れば Some。上限を過ぎた・やめた・役のスレッドがもう無いときは None（そのときは今わかっている様子のまま進める）
+pub fn wait_settled(rx: &Receiver<HoldReport>, limit: Duration, stop: &dyn Fn() -> bool) -> Option<HoldReport> {
+    let deadline = Instant::now() + limit;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() || stop() {
+            return None;
+        }
+        match rx.recv_timeout(left.min(Duration::from_millis(SETTLE_POLL_MS))) {
+            Ok(r) => return Some(r),
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => return None,
+        }
+    }
+}
+
+/// v3.16.1：`wait_settled` が「やめた」を見に行く間隔
+const SETTLE_POLL_MS: u64 = 50;
 
 /// 開いたままにする役（司令塔が持つ）。落とすとスレッドを終わらせ、デバイスを手放す
 pub struct CableHold {
@@ -301,7 +354,7 @@ pub struct CableHold {
 
 impl CableHold {
     /// 役のスレッドを始める。`report` は枠ごとの様子が変わるたびに、役のスレッドから呼ぶ（待たないこと）
-    pub fn start(outputs: OutputSpecs, report: impl Fn(HoldStates) + Send + 'static) -> Self {
+    pub fn start(outputs: OutputSpecs, report: impl Fn(HoldReport) + Send + 'static) -> Self {
         let (tx, rx) = unbounded();
         let _ = tx.send(Msg::Outputs(outputs));
         let errors = tx.clone();
@@ -322,6 +375,14 @@ impl CableHold {
     /// デバイスの一覧が変わった（Windows の通知から）
     pub fn devices_changed(&self) {
         let _ = self.tx.send(Msg::DevicesChanged);
+    }
+
+    /// v3.16.1：ここまでに送った知らせを役が全部さばいたら、今の様子が届く受け口（待つのは `wait_settled`）。
+    /// 役のスレッドがもう無ければ、すぐ「閉じた」になる
+    pub fn settle(&self) -> Receiver<HoldReport> {
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let _ = self.tx.send(Msg::Settle(tx));
+        rx
     }
 }
 
@@ -696,7 +757,7 @@ mod tests {
     fn runner_reports_changes_and_releases_on_shutdown() {
         let w = world();
         let (tx, rx) = unbounded();
-        let reports: Rc<RefCell<Vec<HoldStates>>> = Rc::default();
+        let reports: Rc<RefCell<Vec<HoldReport>>> = Rc::default();
         let r2 = reports.clone();
         tx.send(Msg::Outputs([spec(Some("out-cable"), true, 0), None, None])).unwrap();
         // 遅らせ量だけ：様子は変わらないので知らせない
@@ -712,7 +773,8 @@ mod tests {
         });
         let got = reports.borrow();
         assert_eq!(got.len(), 1, "{got:?}");
-        assert!(got[0][0].unwrap().held);
+        assert!(got[0].states[0].unwrap().held);
+        assert_eq!(got[0].seq, 1, "番号は 1 から");
         assert!(open_ids(&w).is_empty(), "終わったら手放す");
 
         // デバイスの知らせは、まとめる間（約 250ms）が過ぎてから1回だけ処理する
@@ -720,7 +782,7 @@ mod tests {
         w.borrow_mut().refuse.insert("in-cable".into());
         let (tx, rx) = unbounded();
         tx.send(Msg::Outputs([spec(Some("out-cable"), true, 0), None, None])).unwrap();
-        let reports: Rc<RefCell<Vec<HoldStates>>> = Rc::default();
+        let reports: Rc<RefCell<Vec<HoldReport>>> = Rc::default();
         let r2 = reports.clone();
         let handle = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(50));
@@ -747,9 +809,113 @@ mod tests {
         handle.join().unwrap();
         let got = reports.borrow();
         assert_eq!(got.len(), 2, "{got:?}");
-        assert!(!got[0][0].unwrap().held && got[1][0].unwrap().held);
+        assert!(!got[0].states[0].unwrap().held && got[1].states[0].unwrap().held);
+        assert_eq!((got[0].seq, got[1].seq), (1, 2), "知らせるたびに番号が増える");
         let waited = at.borrow().expect("second report");
         assert!(waited >= Duration::from_millis(tuning::DEVICE_NOTICE_DEBOUNCE_MS), "{waited:?}");
+    }
+
+    /// v3.16.1（B2）：Settle は、それより前に送った知らせを全部さばいてから、今の様子を返す。起動直後（最初の設定の知らせを
+    /// まださばいていない）に測り始めても、待てば両端を開いた様子が返る。返す番号は、最後に知らせた番号と同じ
+    #[test]
+    fn settle_answers_after_everything_sent_before() {
+        let w = world();
+        let (tx, rx) = unbounded();
+        let (stx, srx) = unbounded();
+        // 起動：最初の設定の知らせ → すぐに測る（Settle）
+        tx.send(Msg::Outputs([spec(Some("out-hp"), true, 0), spec(Some("out-cable"), true, 0), None])).unwrap();
+        tx.send(Msg::Settle(stx.clone())).unwrap();
+        // 何も変わらないあいだの Settle も返事をする（番号は同じ）
+        tx.send(Msg::Settle(stx)).unwrap();
+        tx.send(Msg::Shutdown).unwrap();
+        let reports: Rc<RefCell<Vec<HoldReport>>> = Rc::default();
+        let r2 = reports.clone();
+        run(Keeper::new(Fake(w.clone())), rx, move |r| r2.borrow_mut().push(r));
+        let first = srx.try_recv().expect("settled");
+        assert!(first.states[1].unwrap().held, "両端を開き終えてから返す");
+        assert_eq!(first.states[0], None);
+        assert_eq!(first, *reports.borrow().last().unwrap(), "最後に知らせたものと同じ番号・様子");
+        assert_eq!(srx.try_recv().expect("second"), first);
+    }
+
+    /// v3.16.1：まとめ中のデバイスの知らせは、Settle を受けたらまとめを待たずにさばく（開き直した様子を返す）。
+    /// さばいたあとは、まとめの時刻が来ても同じ知らせを二度さばかない
+    #[test]
+    fn settle_handles_a_pending_device_notice_at_once() {
+        let w = world();
+        w.borrow_mut().refuse.insert("in-cable".into());
+        let (tx, rx) = unbounded();
+        let (stx, srx) = unbounded();
+        tx.send(Msg::Outputs([spec(Some("out-cable"), true, 0), None, None])).unwrap();
+        let reports: Rc<RefCell<Vec<HoldReport>>> = Rc::default();
+        let r2 = reports.clone();
+        let w3 = w.clone();
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            tx.send(Msg::DevicesChanged).unwrap();
+            tx.send(Msg::Settle(stx)).unwrap();
+            std::thread::sleep(Duration::from_millis(tuning::DEVICE_NOTICE_DEBOUNCE_MS * 2));
+            tx.send(Msg::Shutdown).unwrap();
+        });
+        let mut first = true;
+        let started = Instant::now();
+        let at: Rc<RefCell<Option<Duration>>> = Rc::default();
+        let at2 = at.clone();
+        run(Keeper::new(Fake(w.clone())), rx, move |r| {
+            if first {
+                first = false;
+                w3.borrow_mut().refuse.clear();
+            } else {
+                *at2.borrow_mut() = Some(started.elapsed());
+            }
+            r2.borrow_mut().push(r);
+        });
+        handle.join().unwrap();
+        let got = srx.try_recv().expect("settled");
+        assert!(got.states[0].unwrap().held, "開き直した様子を返す");
+        // 知らせは約 30ms に送った。まとめ（約 250ms）を待たずにさばいた
+        let waited = at.borrow().expect("second report");
+        assert!(waited < Duration::from_millis(tuning::DEVICE_NOTICE_DEBOUNCE_MS), "{waited:?}");
+        let reps = reports.borrow();
+        assert_eq!(reps.len(), 2, "{reps:?}");
+        assert_eq!(got, reps[1]);
+        // 二度さばいていない：開こうとしたのは、最初の2回（入口・断られた出口）と、知らせでの出口の1回だけ
+        assert_eq!(w.borrow().attempts, 3);
+    }
+
+    /// v3.16.1：返事を待つのは上限まで。やめたら（stop）すぐ戻る。役のスレッドがもう無ければすぐ戻る
+    #[test]
+    fn wait_settled_is_bounded_and_stoppable() {
+        // 返事が来る
+        let (tx, rx) = unbounded();
+        let r = HoldReport { seq: 3, states: [None, Some(HoldState { held: true, epoch: 2 }), None] };
+        tx.send(r).unwrap();
+        assert_eq!(wait_settled(&rx, Duration::from_millis(500), &|| false), Some(r));
+        // 来ない：上限で戻る
+        let started = Instant::now();
+        assert_eq!(wait_settled(&rx, Duration::from_millis(120), &|| false), None);
+        let took = started.elapsed();
+        assert!(took >= Duration::from_millis(120) && took < Duration::from_millis(1000), "{took:?}");
+        // やめた：上限を待たない
+        let started = Instant::now();
+        assert_eq!(wait_settled(&rx, Duration::from_secs(10), &|| true), None);
+        assert!(started.elapsed() < Duration::from_millis(500));
+        // 役のスレッドが無い（送り手が落ちた）
+        drop(tx);
+        let started = Instant::now();
+        assert_eq!(wait_settled(&rx, Duration::from_secs(10), &|| false), None);
+        assert!(started.elapsed() < Duration::from_millis(500));
+    }
+
+    /// v3.16.1：司令塔の `settle` は、役のスレッドが終わっていれば、待たずに「閉じた」になる
+    #[test]
+    fn settle_on_a_stopped_keeper_returns_at_once() {
+        let (tx, rx) = unbounded::<Msg>();
+        drop(rx);
+        let hold = CableHold { tx };
+        let started = Instant::now();
+        assert_eq!(wait_settled(&hold.settle(), Duration::from_secs(10), &|| false), None);
+        assert!(started.elapsed() < Duration::from_millis(500));
     }
 
     /// 手で動かす補助：試し用のデータのフォルダ（まだ無いフォルダ）を作り、名前の一部で選んだ再生デバイスを出力先にオンで入れる。

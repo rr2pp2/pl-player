@@ -7,12 +7,20 @@
 //! - `latency_cancel`：やめる（窓を閉じたときも）
 //! - `latency_apply`：「この値を入れる」。測ったときと同じデバイスの枠にだけ入れる。
 //!   v3.16.0：測った間ずっと同じ「開いたままの仮想ケーブルの流れ」だった枠は、測り直しを促すのをやめる（`hold_epoch`）
+//! - v3.16.1：測る前と「この値を入れる」の前に、仮想ケーブルを開いたままにする役が知らせをさばき終えるのを待つ（上限
+//!   `HOLD_SETTLE_MS`。B2：起動直後に測ると、役がまだ開き終えておらず印が付かなかった）。「この値を入れる」は、入れた枠のうち
+//!   まだ測り直しを促す枠も返す（B1：測り終えてから入れるまでの間に開き直されたことを、画面が添える）
+//! - v3.16.1（検査1回目の1）：測り終えた直後にも同じように待ってから様子を取り直す（測っている間に届いたデバイスの知らせを、
+//!   まとめを待たずにさばかせる）。測る前の待ちと合わせて `HOLD_SETTLE_MS` まで（いちばん長い場合を延ばさない。`after_settle_limit`）
+//! - v3.16.1（検査1回目の2）：「この値を入れる」の前の待ちが上限を過ぎたら、印を付けない（役がまとめ中の開き直しをさばけて
+//!   いないと、古い番号と今の番号が一致して誤って促しを消すため）。促しの残る枠を返し、`holdUnsettled` で画面が添える
 //!
 //! 外へは通信しない。測る間の音（クリック）は、測る出力と同じデバイスへ鳴らすだけ。
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tauri::State;
@@ -159,6 +167,9 @@ pub struct ReportRow {
 pub struct LatencyReport {
     pub abort: Option<AbortCode>,
     pub rows: Vec<ReportRow>,
+    /// v3.16.1（B2）：測る前に、仮想ケーブルを開いたままにする役が開き終えるのを待ちきれなかった（上限を過ぎた）。
+    /// この測定で入れても促しが残ったときに、画面が「開き終える前に測った」と添える。やめた・始めなかったときは false
+    pub hold_unsettled: bool,
 }
 
 fn measurable(s: &MeasureSlot) -> bool {
@@ -264,7 +275,28 @@ fn report_rows(
 }
 
 fn aborted(slots: &[MeasureSlot], code: AbortCode) -> LatencyReport {
-    LatencyReport { abort: Some(code), rows: report_rows(slots, &[], None, &[], &[]) }
+    LatencyReport { abort: Some(code), rows: report_rows(slots, &[], None, &[], &[]), hold_unsettled: false }
+}
+
+/// v3.16.1：仮想ケーブルを開いたままにする役を待つ上限
+fn hold_settle_limit() -> Duration {
+    Duration::from_millis(latency::tuning::HOLD_SETTLE_MS)
+}
+
+/// v3.16.1（検査1回目の1）：測り終えた直後に役を待つ上限。測る前に待った長さ（`spent`）を引いた残り（測る前と合わせて
+/// `HOLD_SETTLE_MS` まで。いちばん長い場合の「長くて 20 秒ほど」を延ばさない）。測る前に上限まで待ったなら 0（待たない）
+fn after_settle_limit(spent: Duration) -> Duration {
+    hold_settle_limit().saturating_sub(spent)
+}
+
+/// v3.16.1（検査1回目の2）：「この値を入れる」で印を付ける候補。役を待ちきれなかった（`settled` が false）ときは付けない
+/// （役がまとめ中の開き直しをさばけていないと、古い番号と今の番号が一致して、誤って促しを消すため。促しは残す）
+fn confirm_if_settled(settled: bool, confirm: Vec<(usize, u64)>) -> Vec<(usize, u64)> {
+    if settled {
+        confirm
+    } else {
+        Vec::new()
+    }
 }
 
 fn check_choices(choices: &[CaptureChoice]) -> AppResult<()> {
@@ -305,9 +337,6 @@ pub async fn latency_measure(state: State<'_, AppState>, run: u64, choices: Vec<
     let task = tauri::async_runtime::spawn_blocking(move || {
         // 走っている印は、このスレッドが終わるときに下ろす（画面の待ちが先に切れても、測定が終わるまでは次を始めない）
         let _running = running;
-        let list = list_input_devices();
-        let planned = plan_targets(&slots, &list, &choices);
-        let targets: Vec<Target> = planned.iter().map(|(_, t)| t.clone()).collect();
         let stop = || {
             if flags.is_cancelled(run) {
                 Some(Abort::Cancelled)
@@ -317,6 +346,24 @@ pub async fn latency_measure(state: State<'_, AppState>, run: u64, choices: Vec<
                 None
             }
         };
+        // v3.16.1（B2）：仮想ケーブルを開いたままにする役が、ここまでの知らせをさばき終える（起動直後なら両端を開き終える）のを待つ。
+        // 待ちきれなければ今わかっている様子のまま測る（そのときは印が付かず促しが残る安全側。画面で添える）
+        let settle_from = Instant::now();
+        let settled = controller.settle_cable_holds(hold_settle_limit(), &|| stop().is_some());
+        let settle_spent = settle_from.elapsed();
+        match stop() {
+            Some(Abort::Playing) => return aborted(&slots, AbortCode::Playing),
+            Some(Abort::Cancelled) => return aborted(&slots, AbortCode::Cancelled),
+            None => {}
+        }
+        // 測る前の様子は、待ったあとで取り直す（開いたままの流れの番号を、さばき終えた様子で比べる）
+        let slots = controller.measure_slots();
+        if slots.iter().filter(|s| measurable(s)).count() < 2 {
+            return aborted(&slots, AbortCode::NotEnough);
+        }
+        let list = list_input_devices();
+        let planned = plan_targets(&slots, &list, &choices);
+        let targets: Vec<Target> = planned.iter().map(|(_, t)| t.clone()).collect();
         match catch_unwind(AssertUnwindSafe(|| latency::measure_with(&targets, &stop, Options::default()))) {
             Ok(Ok(diags)) => {
                 // 手元のログ（%APPDATA% の logs）に、出力ごと・回ごとの記録を残す。機器の名前は入れず、枠の番号と録る所の種類だけ
@@ -326,11 +373,18 @@ pub async fn latency_measure(state: State<'_, AppState>, run: u64, choices: Vec<
                     tracing::info!("latency slot{slot} {kind} {:.0}Hz: {}", t.freq_hz, diag_line(d));
                 }
                 let outcomes: Vec<_> = diags.into_iter().map(|d| d.outcome).collect();
-                // v3.16.0：測る間に、開いたままの仮想ケーブルの流れが開き直されていないか（されていれば、その枠の値は今の流れのものでない）
+                // v3.16.0：測る間に、開いたままの仮想ケーブルの流れが開き直されていないか（されていれば、その枠の値は今の流れのものでない）。
+                // v3.16.1（検査1回目の1）：取り直す前に、役が測っている間の知らせ（まとめ中のデバイスの知らせも）をさばき終えるのを待つ。
+                // 待ちきれなくても安全側（印は「この値を入れる」の前の待ちと番号の比べで弾く。添える文が「測り終えてから」になるだけ）
+                controller.settle_cable_holds(after_settle_limit(settle_spent), &|| stop().is_some());
                 let after = controller.measure_slots();
                 let epochs = steady_epochs(&slots, &after);
                 let changed = changed_holds(&slots, &after);
-                LatencyReport { abort: None, rows: report_rows(&slots, &planned, Some(&outcomes), &epochs, &changed) }
+                LatencyReport {
+                    abort: None,
+                    rows: report_rows(&slots, &planned, Some(&outcomes), &epochs, &changed),
+                    hold_unsettled: !settled,
+                }
             }
             Ok(Err(Abort::Playing)) => aborted(&slots, AbortCode::Playing),
             Ok(Err(Abort::Cancelled)) => aborted(&slots, AbortCode::Cancelled),
@@ -368,17 +422,41 @@ fn confirm_items(items: &[ApplyItem], applied: &[usize]) -> Vec<(usize, u64)> {
     items.iter().filter(|i| applied.contains(&i.slot)).filter_map(|i| i.hold_epoch.map(|e| (i.slot, e))).collect()
 }
 
+/// 「この値を入れる」の結果（v3.16.1 で番号の並びから形を変えた）
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApplyResult {
+    /// 入れた枠の番号（測ってからデバイスが変わった枠には入れない）
+    pub applied: Vec<usize>,
+    /// v3.16.1（B1）：入れた枠のうち、それでも測り直しを促す仮想ケーブルの枠（測り終えてから開き直された・
+    /// 測ったときはまだ開き終えていなかった）。画面がそのことを添える
+    pub stale: Vec<usize>,
+    /// v3.16.1（検査1回目の2）：入れる前に、仮想ケーブルを開いたままにする役を待ちきれなかった（上限を過ぎた）。
+    /// そのときは印を付けない（促しは残る）。画面は促しの残る枠があれば「確かめきれなかった」と添える
+    pub hold_unsettled: bool,
+}
+
 /// 遅らせ量にまとめて入れる。入れた枠の番号を返す（測ってからデバイスが変わった枠には入れない）。
-/// v3.16.0：入れた枠のうち、測った間と今とで開いたままの仮想ケーブルの流れが同じものは、測り直しを促すのをやめる
+/// v3.16.0：入れた枠のうち、測った間と今とで開いたままの仮想ケーブルの流れが同じものは、測り直しを促すのをやめる。
+/// v3.16.1：印を付ける前に、仮想ケーブルを開いたままにする役が知らせをさばき終えるのを待つ（まとめ中のデバイスの知らせで
+/// 開き直す前の番号に印を付けて、促しを消してから戻す、という揺れを作らない）。待つのは画面のスレッドの外
 #[tauri::command]
-pub async fn latency_apply(state: State<'_, AppState>, items: Vec<ApplyItem>) -> AppResult<Vec<usize>> {
+pub async fn latency_apply(state: State<'_, AppState>, items: Vec<ApplyItem>) -> AppResult<ApplyResult> {
     if items.len() > crate::audio::SLOTS {
         return Err(AppError::new(ErrorKind::OutputInvalid, "too many items"));
     }
     let v: Vec<(usize, Option<String>, u32)> = items.iter().map(|i| (i.slot, i.device_id.clone(), i.delay_ms)).collect();
     let applied = state.controller.output_set_delays(&v)?;
-    state.controller.confirm_cable_measured(&confirm_items(&items, &applied));
-    Ok(applied)
+    let confirm = confirm_items(&items, &applied);
+    let controller: Arc<Controller> = state.controller.clone();
+    let done = applied.clone();
+    let (settled, stale) = tauri::async_runtime::spawn_blocking(move || {
+        let settled = controller.settle_cable_holds(hold_settle_limit(), &|| false);
+        (settled, controller.confirm_cable_measured(&confirm_if_settled(settled, confirm), &done))
+    })
+    .await
+    .map_err(|e| AppError::other(format!("latency apply: {e}")))?;
+    Ok(ApplyResult { applied, stale, hold_unsettled: !settled })
 }
 
 #[cfg(test)]
@@ -495,6 +573,42 @@ mod tests {
         .unwrap();
         assert_eq!(items[0].hold_epoch, None, "3.15.1 までの形（holdEpoch なし）も受ける");
         assert_eq!(confirm_items(&items, &[0, 2]), vec![(2, 6)]);
+    }
+
+    /// v3.16.1：画面へ渡す形。「この値を入れる」は入れた枠と、まだ促しの残る枠（B1）。結果には「開き終える前に測った」（B2）。
+    /// やめた・始めなかった結果は false。待つ上限は、開くのを待つ上限と同じ
+    #[test]
+    fn apply_result_and_report_shapes() {
+        let r = ApplyResult { applied: vec![0, 2], stale: vec![2], hold_unsettled: false };
+        assert_eq!(serde_json::to_value(&r).unwrap(), serde_json::json!({ "applied": [0, 2], "stale": [2], "holdUnsettled": false }));
+        let a = aborted(&[slot(0, "ヘッドホン", OutputStatus::Ok, 0)], AbortCode::Cancelled);
+        let v = serde_json::to_value(&a).unwrap();
+        assert_eq!(v["holdUnsettled"], serde_json::json!(false));
+        assert_eq!(v["abort"], serde_json::json!("cancelled"));
+        assert_eq!(hold_settle_limit(), Duration::from_millis(latency::tuning::OPEN_TIMEOUT_MS));
+    }
+
+    /// v3.16.1（検査1回目の1）：測り終えた直後に待つ上限は、測る前に待った長さを引いた残り。合わせて HOLD_SETTLE_MS を超えない
+    #[test]
+    fn after_settle_shares_the_limit_with_before() {
+        let all = hold_settle_limit();
+        assert_eq!(after_settle_limit(Duration::ZERO), all, "ふだん（測る前に待たなかった）は全部使える");
+        let spent = Duration::from_millis(1200);
+        assert_eq!(after_settle_limit(spent), all - spent);
+        assert_eq!(after_settle_limit(spent) + spent, all);
+        // 測る前に上限まで（以上）待ったなら、待たない
+        assert_eq!(after_settle_limit(all), Duration::ZERO);
+        assert_eq!(after_settle_limit(all + Duration::from_millis(80)), Duration::ZERO);
+    }
+
+    /// v3.16.1（検査1回目の2）：「この値を入れる」の前に役を待ちきれなかったら、印を付けない（促しを誤って消さない）
+    #[test]
+    fn no_confirm_when_the_keeper_did_not_settle() {
+        let c = vec![(1, 4), (2, 7)];
+        assert_eq!(confirm_if_settled(true, c.clone()), c);
+        assert!(confirm_if_settled(false, c).is_empty());
+        let r = ApplyResult { applied: vec![1, 2], stale: vec![1, 2], hold_unsettled: true };
+        assert_eq!(serde_json::to_value(&r).unwrap()["holdUnsettled"], serde_json::json!(true));
     }
 
     /// 走っている間は2つ目を始めない。終われば（panic でも）次を始められる

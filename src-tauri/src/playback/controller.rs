@@ -13,7 +13,7 @@ use super::order::{build_order, next_pos, prev_pos, Repeat, Rng};
 use super::output_control::{OutRuntime, OutputsView};
 use super::outputs::{self, Mode, OutputsDoc};
 use super::queue::Queue;
-use crate::audio::cable_hold::{CableHold, HoldStates};
+use crate::audio::cable_hold::{CableHold, HoldReport, HoldStates};
 use crate::audio::{AudioEngine, Command, Event, SLOTS};
 use crate::db::{self, tracks::Track, Db};
 use crate::error::{AppError, ErrorKind};
@@ -108,6 +108,8 @@ pub(super) struct Inner {
     pub(super) out_rt: [OutRuntime; SLOTS],
     /// v3.16.0：枠ごとの、仮想ケーブルを開いたままにしている様子（開いたままにする役が知らせたもの）
     pub(super) cables: HoldStates,
+    /// v3.16.1：`cables` を受けた知らせの番号（`HoldReport::seq`。これより古い知らせは捨てる。0 はまだ受けていない）
+    pub(super) cables_seq: u64,
     /// v3.16.0：遅れを測って「この値を入れる」をした、開いたままの流れの番号。枠の番号ではなく流れの番号で持つ
     /// （番号は二度と使わず、同じデバイスの流れは枠を入れ替えても同じ番号のため）。今の流れの番号がここに無ければ
     /// 「入っている遅らせ量が外れているかもしれない」（output_control.rs の `cable_flags`）。今の流れに無い番号は捨てる
@@ -163,7 +165,7 @@ impl Controller {
         let volume = out_doc.master.get(mode);
         let engine = AudioEngine::start(out_doc.specs(), out_doc.gains(mode, saved.muted));
         // v3.16.0：仮想ケーブルを開いたままにする役。様子の知らせは、下の通知を受けるスレッドで受ける（役のスレッドは待たせない）
-        let (hold_tx, hold_rx) = crossbeam_channel::unbounded::<HoldStates>();
+        let (hold_tx, hold_rx) = crossbeam_channel::unbounded::<HoldReport>();
         let cables = CableHold::start(out_doc.specs(), move |s| {
             let _ = hold_tx.send(s);
         });
@@ -195,6 +197,7 @@ impl Controller {
                 mode,
                 out_rt: Default::default(),
                 cables: Default::default(),
+                cables_seq: 0,
                 cable_measured: Vec::new(),
                 rng,
                 consecutive_failures: 0,

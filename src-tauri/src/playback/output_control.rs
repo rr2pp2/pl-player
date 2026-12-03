@@ -7,12 +7,18 @@
 //! v3.16.0：枠の設定は、仮想ケーブルの両端を開いたままにする役（`audio::cable_hold`）にも同じものを送る。
 //! 役が開いたままの流れを新しく開くたびに、その仮想ケーブルの遅れは変わったかもしれないので、画面で測り直しを促す
 //! （`cable_flags`）。今の流れの中で測って「この値を入れる」をしたら（`confirm_cable_measured`）、促すのをやめる。
+//!
+//! v3.16.1：役の知らせは番号つき（`HoldReport`）で、古い知らせは捨てる（`accept_report`）。遅れを測る前と「この値を入れる」の前に、
+//! 役が知らせを全部さばき終えるのを上限つきで待つ（`settle_cable_holds`）。「この値を入れる」のあと、入れた枠のうち
+//! まだ促しの残る仮想ケーブルの枠を返す（`still_stale`。画面がそのことを添える）。
 
 use serde::Serialize;
 
+use std::time::Duration;
+
 use super::controller::{Controller, Inner, Notice};
 use super::outputs::{self, DeviceRef, Mode, OpError, OutputsDoc, PerMode};
-use crate::audio::cable_hold::{HoldState, HoldStates};
+use crate::audio::cable_hold::{wait_settled, HoldReport, HoldState, HoldStates};
 use crate::audio::{Command, OutputBank, OutputStatus, UnavailableReason, SLOTS};
 use crate::db;
 use crate::error::{AppError, AppResult};
@@ -115,6 +121,28 @@ pub fn confirm_measured(cables: &HoldStates, measured: &mut Vec<u64>, items: &[(
 /// v3.16.0：今の流れに無い番号（手放した流れ。番号は二度と使わない）を印から捨てる
 pub fn forget_released(cables: &HoldStates, measured: &mut Vec<u64>) {
     measured.retain(|e| cables.iter().flatten().any(|h| h.epoch == *e));
+}
+
+/// v3.16.1：役の知らせを受ける。もう受けた番号より古い（同じ）知らせは捨てる（`settle` の返事を先に受けたあとで、
+/// 通知を受けるスレッドに溜まっていた古い知らせが届くことがあるため）。新しい知らせなら番号を進め、様子が変わったら
+/// 手放した流れの印を捨てて true（画面へ送り直す）
+pub fn accept_report(seq: &mut u64, cables: &mut HoldStates, measured: &mut Vec<u64>, r: HoldReport) -> bool {
+    if r.seq <= *seq {
+        return false;
+    }
+    *seq = r.seq;
+    if *cables == r.states {
+        return false;
+    }
+    *cables = r.states;
+    forget_released(cables, measured);
+    true
+}
+
+/// v3.16.1（B1）：`slots` のうち、今も測り直しを促す（開いたままの仮想ケーブルで、今の流れで測って入れていない）枠。
+/// `on` は枠ごとのオン（空の枠は false）。範囲の外の枠は無視する
+pub fn still_stale(on: &[bool; SLOTS], cables: &HoldStates, measured: &[u64], slots: &[usize]) -> Vec<usize> {
+    slots.iter().copied().filter(|n| *n < SLOTS && cable_flags(on[*n], cables[*n], measured).1).collect()
 }
 
 fn view_of(i: &Inner) -> OutputsView {
@@ -360,31 +388,49 @@ impl Controller {
             .collect()
     }
 
-    /// v3.16.0：仮想ケーブルを開いたままにする役からの、枠ごとの様子
-    pub(super) fn on_cable_holds(&self, s: HoldStates) {
-        {
-            let mut i = self.lock();
-            if i.cables == s {
-                return;
-            }
-            i.cables = s;
-            let cables = i.cables;
-            forget_released(&cables, &mut i.cable_measured);
-        }
-        self.publish_outputs();
-    }
-
-    /// v3.16.0：遅れを測って「この値を入れる」をした。`(枠, 測った間ずっと同じだった開いたままの流れの番号)`。
-    /// 今もその流れのままの枠は、測り直しを促すのをやめる
-    pub fn confirm_cable_measured(&self, items: &[(usize, u64)]) {
+    /// v3.16.0：仮想ケーブルを開いたままにする役からの、枠ごとの様子（v3.16.1：番号つき。古い知らせは捨てる）
+    pub(super) fn on_cable_holds(&self, r: HoldReport) {
         let changed = {
             let mut i = self.lock();
-            let cables = i.cables;
-            confirm_measured(&cables, &mut i.cable_measured, items)
+            let i = &mut *i;
+            accept_report(&mut i.cables_seq, &mut i.cables, &mut i.cable_measured, r)
         };
         if changed {
             self.publish_outputs();
         }
+    }
+
+    /// v3.16.1（B2）：仮想ケーブルを開いたままにする役が、ここまでの知らせ（起動時の設定・出力先の変更・デバイスの知らせ）を
+    /// 全部さばき終えるのを待ち、その様子を取り込む。待つのは `limit` まで。`stop` が true を返したらやめる。
+    /// さばき終えた様子を取り込めたら true。上限を過ぎた・やめた・役が無いときは false（今わかっている様子のまま進める）。
+    /// 待つ間は司令塔の鍵を持たない
+    pub fn settle_cable_holds(&self, limit: Duration, stop: &dyn Fn() -> bool) -> bool {
+        let rx = self.cables.settle();
+        match wait_settled(&rx, limit, stop) {
+            Some(r) => {
+                self.on_cable_holds(r);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// v3.16.0：遅れを測って「この値を入れる」をした。`items` は `(枠, 測った間ずっと同じだった開いたままの流れの番号)`。
+    /// 今もその流れのままの枠は、測り直しを促すのをやめる。
+    /// v3.16.1（B1）：`applied`（値を入れた枠）のうち、それでも促しが残る枠を返す（測ったあとに開き直された・
+    /// 測ったときはまだ開いていなかった仮想ケーブル。画面がそのことを添える）
+    pub fn confirm_cable_measured(&self, items: &[(usize, u64)], applied: &[usize]) -> Vec<usize> {
+        let (changed, stale) = {
+            let mut i = self.lock();
+            let cables = i.cables;
+            let changed = confirm_measured(&cables, &mut i.cable_measured, items);
+            let on: [bool; SLOTS] = std::array::from_fn(|n| i.outputs.slot(n).is_some_and(|s| s.on));
+            (changed, still_stale(&on, &cables, &i.cable_measured, applied))
+        };
+        if changed {
+            self.publish_outputs();
+        }
+        stale
     }
 
     /// 曲を流しているか（遅れを測るのは、流していないときだけ。2.3 ）
@@ -501,6 +547,52 @@ mod tests {
         let none: HoldStates = [None, None, None];
         let mut n: Vec<u64> = vec![];
         assert!(!confirm_measured(&none, &mut n, &[(2, 0)]));
+    }
+
+    /// v3.16.1：役の知らせは番号で古いものを捨てる。settle の返事（新しい番号）を先に取り込んだあとで、溜まっていた古い知らせが
+    /// 届いても、様子を前に戻さない。同じ番号も捨てる。新しい知らせで手放した流れの印は捨てる
+    #[test]
+    fn older_reports_do_not_roll_back() {
+        let (mut seq, mut cables, mut m): (u64, HoldStates, Vec<u64>) = (0, [None, None, None], vec![]);
+        let r1 = HoldReport { seq: 1, states: [None, Some(HoldState { held: false, epoch: 1 }), None] };
+        let r2 = HoldReport { seq: 2, states: [None, held(2), None] };
+        // 起動直後に測る：settle の返事（r2）が、通知を受けるスレッドの r1 より先に届いた
+        assert!(accept_report(&mut seq, &mut cables, &mut m, r2));
+        assert!(!accept_report(&mut seq, &mut cables, &mut m, r1), "古い知らせは捨てる");
+        assert_eq!((seq, cables), (2, r2.states));
+        // 同じもの（通知を受けるスレッドからの r2）
+        assert!(!accept_report(&mut seq, &mut cables, &mut m, r2));
+        // 印を付けたあと、新しい知らせで開き直した：前の印は捨てる
+        assert!(confirm_measured(&cables, &mut m, &[(1, 2)]));
+        let r3 = HoldReport { seq: 3, states: [None, held(5), None] };
+        assert!(accept_report(&mut seq, &mut cables, &mut m, r3));
+        assert!(m.is_empty());
+        // 番号は進んだが様子は同じ：送り直さない
+        assert!(!accept_report(&mut seq, &mut cables, &mut m, HoldReport { seq: 4, states: r3.states }));
+        assert_eq!(seq, 4);
+    }
+
+    /// v3.16.1（B1）：入れた枠のうち、今も促しが残る枠。測り終えてから開き直した（印の番号と今の番号が違う）・
+    /// 測ったときはまだ開いていなかった（印が付かなかった）仮想ケーブルの枠は残る。印の付いた枠・仮想ケーブルでない枠・
+    /// オフの枠・片方しか開けていない枠・入れていない枠・範囲の外の枠は返さない
+    #[test]
+    fn still_stale_lists_applied_cables_that_keep_the_notice() {
+        let on = [true, true, true];
+        // 枠0：ヘッドホン。枠1：測ったあと開き直した（測ったのは 4、今は 6）。枠2：印が付いた
+        let cables: HoldStates = [None, held(6), held(7)];
+        let mut m: Vec<u64> = vec![];
+        confirm_measured(&cables, &mut m, &[(1, 4), (2, 7)]);
+        assert_eq!(m, vec![7]);
+        assert_eq!(still_stale(&on, &cables, &m, &[0, 1, 2]), vec![1]);
+        // 入れていない枠は返さない
+        assert_eq!(still_stale(&on, &cables, &m, &[0, 2]), Vec::<usize>::new());
+        // 起動直後：測ったときは開いていなかった（印の候補が無い）。入れたときには開いていた
+        let mut m2: Vec<u64> = vec![];
+        confirm_measured(&cables, &mut m2, &[]);
+        assert_eq!(still_stale(&on, &cables, &m2, &[0, 1, 2]), vec![1, 2]);
+        // オフ・片方しか開けていない・範囲の外
+        let half: HoldStates = [None, Some(HoldState { held: false, epoch: 6 }), held(7)];
+        assert_eq!(still_stale(&[true, true, false], &half, &[], &[1, 2, 9]), Vec::<usize>::new());
     }
 
     /// v3.16.0（検査1回目の3）：印は流れの番号で持つので、枠の並びが入れ替わっても（同じ流れなら）促しは出ない。
