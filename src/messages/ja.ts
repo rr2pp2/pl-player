@@ -8,7 +8,11 @@ import type {
   LyricsFetchOne,
   LyricsFetchProgress,
   Notice,
+  PluginAddError,
+  PluginItemView,
+  PluginScanProgress,
   SkinNotice,
+  SlotPluginsView,
   SkinParts,
 } from "../ipc/types";
 
@@ -93,6 +97,15 @@ export const errorText: Record<ErrorCode, string> = {
   settings_zip_is_skin: "これはスキンの zip です。「設定」→「着せ替え」の「＋ zip を取り込む…」から開いてください。",
   // スキンの数（v3.15.1）。何も入れていない
   skin_limit: "取り込めるスキンは 30 個までです（設定のバックアップに入れられる数と同じ）。使わないスキンを削除してから、もう一度取り込んでください。",
+  // プラグイン（VST3。4段目。docs\プラグイン_仕様.md 2.8）。何も変えていない
+  plugin_invalid: "プラグインの操作ができませんでした（並びが変わったか、見つかったプラグインの一覧に無いものです）。小窓を開き直してください。",
+  plugin_limit: "1つの出力に 8 つまでです。",
+  plugin_host_stopped: "プラグインが止まっているので足せません。「読み直す」を押してから足してください。",
+  plugin_busy: "ほかのプラグインを足している途中です。終わってから、もう一度お試しください。",
+  plugin_folder_limit: "探すフォルダは 8 個までです。使わないフォルダを外してから足してください。",
+  plugin_scan_busy: "もうプラグインを探しています。",
+  plugin_preset_exists: "同じ名前のプリセットがあります。",
+  plugin_preset_limit: "プリセットは 50 個までです。使わないものを消してから保存してください。",
   other: "処理を完了できませんでした。",
 };
 
@@ -124,9 +137,185 @@ export function noticeText(n: Notice): { text: string; detail: string } {
       return { text: "取り込みの途中です。終わってから、もう一度お試しください。", detail: "" };
     case "import_refused_legacy_reread":
       return { text: "古い文字コードのタグを読み直している途中なので、取り込み・再走査をしませんでした。終わってから、もう一度お試しください。", detail: "" };
+    // プラグイン（VST3。4段目。2.8）
+    case "plugin_host_stopped":
+      return { text: pluginText.hostStoppedNotice(n.from ?? ""), detail: "" };
+    case "plugin_scan_done":
+      return { text: pluginText.scanResult(Number(n.from ?? 0), Number(n.to ?? 0)), detail: "" };
+    case "plugin_editor_failed":
+      return { text: "プラグインの画面を開けませんでした。", detail: "" };
     default:
       return { text: n.code, detail: n.detail };
   }
+}
+
+/** 商標の1行（英語のまま。docs\プラグイン_仕様.md 6章。設定の「ヘルプ」のタブ・初めて足すときの断り・README・配る README。
+ *  前は並びの小窓の下の端にも置いていた。作者の決定 2026-12-10 で「ヘルプ」のタブへ移した） */
+export const VST_TRADEMARK = "VST is a registered trademark of Steinberg Media Technologies GmbH.";
+
+/**
+ * 設定の「ヘルプ」のタブ（作者の決定 2026-12-10。src\views\SettingsHelp.tsx）。節ごとに1つの組。
+ * プラグイン（VST®3）の節は、並びの小窓の下の端にあった3つ（保証の外の文・商標の1行・第三者の表記）を移したもの
+ */
+export const helpText = {
+  plugins: {
+    title: "プラグイン（VST®3）",
+    commLabel: "通信",
+    commHint: "プラグインは、それぞれの作り手のプログラムです。PL Player 自身は通信しませんが、プラグインが外へ通信するかどうかは PL Player からは見えません。",
+    trademarkLabel: "商標",
+    noticesLabel: "第三者の表記",
+    noticesOpen: "全文を見る",
+    noticesClose: "全文を閉じる",
+    noticesLoading: "読んでいます…",
+    noticesFailed: "第三者の表記を読めませんでした。「全文を閉じる」を押してから「全文を見る」を押すと、もう一度読みます。",
+    noticesHint: "プラグインの受け口に使っている部品（VST 3 SDK・vst3・com-scrape-types）の著作権表記とライセンスの全文です。配る zip の THIRD-PARTY-NOTICES.txt と同じ中身です。",
+  },
+};
+
+/**
+ * プラグイン（VST®3。4段目。docs\プラグイン_仕様.md 2.7・2.8）の文。
+ * 「断った」（init）は、読み込みのときだけでなく、読んだあとの動かし直し・出力のレートの設定を断ったときも同じ状態になる（3.11）。
+ * 4段目で見直し、どちらにも合うように「動かすのを断りました」にした
+ */
+export const pluginText = {
+  /** 読み込めない理由（2.8） */
+  reason: {
+    not_x64: "64bit の VST3 ではありません",
+    not_stereo: "左右（ステレオ）で使えないプラグインです",
+    file: "プラグインのファイルを開けませんでした",
+    crashed: "読み込む途中でプラグインが止まりました",
+    timeout: "時間内に読み込めませんでした",
+    init: "プラグインが動かすのを断りました（読み込み・処理の設定・出力のレートの設定のどれか）",
+    stopped: "プラグインが止まりました",
+    full: "1つの出力に 8 つまでです",
+    other: "読み込めませんでした",
+  } as Record<string, string>,
+  rowStopped: "プラグインが止まりました",
+  rowNotResponding: "プラグインが応答していません",
+  rowPreparing: "プラグインを用意しています",
+  notRespondingDetail: "プラグインの画面の処理が応答していません",
+  reload: "読み直す",
+  hostStoppedNotice: (n: string) => `出力${n}のプラグインが止まりました。詳細のミキサーから読み直せます`,
+  scanResult: (found: number, failed: number) => `${found} 個見つかりました（読めなかったファイル ${failed}）`,
+  scanning: (done: number, total: number) => `探しています…（${done} / ${total} 個目）`,
+  walking: (walked: number) => `フォルダを見ています…（${walked} 個）`,
+  scanLimited: (paths: string[]) =>
+    `フォルダが多すぎて、途中までしか探せなかった場所があります（${paths.join("、")}）。探す場所に、プラグインの入っているもっと奥のフォルダを足すと、そこは全部探せます`,
+  loading: "読み込んでいます…",
+  bypassed: "切っています",
+  notFound: "見つかりません",
+  notFoundTip: "この PC で見つかりません。この1つは素通りしています。入れ直して『探し直す』を押すと戻ります",
+  tooLate: "遅れが大きくて使えません",
+  tooLateTip: (ms: string) => `並びの遅れの合計が 500 ms を超えるため、この1つは素通りしています（このプラグインの遅れ ${ms}）`,
+  cannotLoad: "読み込めません",
+  stopped: "止まっています",
+  passthrough: "素通りしています",
+  none: "プラグインはありません",
+  empty: "プラグインはありません。『＋ プラグインを足す』で足せます。",
+  catalogEmpty: "プラグインが見つかっていません。『探し直す』を押してください。",
+  tooLateAdd: (ms: string) => `遅れが大きくて使えません（このプラグインの遅れ ${ms}。並びの合計は 500 ms まで）`,
+  cannotAdd: "このプラグインを読み込めませんでした",
+  chainFull: "1つの出力に 8 つまで",
+  noticeTitle: "プラグインを使う前に",
+  noticeBody:
+    "プラグイン（VST®3）は、それぞれの作り手のプログラムです。プラグインが外へ通信するかどうかは PL Player からは見えず、PL Player の『外へ通信しない』の約束の外になります。プラグインは PL Player とは別の処理で動かすので、落ちても再生は止まりません。",
+  outsideWarranty: "プラグインがする通信は PL Player の保証の外です",
+  /** 並びの小窓の行（作者の決定 2026-12-10：「…」のメニューを無くし、行に出す） */
+  moveUp: (name: string) => `${name}を上へ`,
+  moveDown: (name: string) => `${name}を下へ`,
+  remove: "削除",
+  removeLabel: (name: string) => `${name}を削除`,
+  removeTip: "並びから外します。確認はなく、このプラグインの設定も消えます",
+  strongReset: "曲が変わるとき止めて動かし直す",
+  saveBlocked: "保存してあったプラグインの並びかプリセットを読めませんでした。消さずに残しています。この起動の間に変えたものは保存しません（ログに理由があります）",
+};
+
+// ---- プラグインの見せ方の決まり（2.1・2.7。scripts\ui-plugins.test.mts で確かめる） ----
+
+/** 遅れの表示（「12.3 ms」。0.05 ms 未満は「0 ms」） */
+export function fmtMs(ms: number | null | undefined): string {
+  if (ms == null || !Number.isFinite(ms)) return "—";
+  if (ms < 0.05) return "0 ms";
+  return `${ms < 10 ? ms.toFixed(1) : Math.round(ms)} ms`;
+}
+
+const PLUGIN_PROBLEM = new Set(["too_late", "not_found", "not_x64", "not_stereo", "file", "init"]);
+
+/** 1つのプラグインの札（2.7）。動いているものは札を出さない（遅れが 0 でなければ「遅れ ◯ ms」） */
+export function pluginBadge(it: PluginItemView): { text: string; danger: boolean; tip: string } | null {
+  switch (it.status) {
+    case "active":
+      if (it.bypass) return { text: pluginText.bypassed, danger: false, tip: pluginText.bypassed };
+      return it.latencyMs ? { text: `遅れ ${fmtMs(it.latencyMs)}`, danger: false, tip: `このプラグインの遅れ ${fmtMs(it.latencyMs)}` } : null;
+    case "loading":
+      return { text: pluginText.loading, danger: false, tip: pluginText.loading };
+    case "stopped":
+      return { text: pluginText.stopped, danger: false, tip: pluginText.rowStopped };
+    case "not_found":
+      return { text: pluginText.notFound, danger: true, tip: pluginText.notFoundTip };
+    case "too_late":
+      return { text: pluginText.tooLate, danger: true, tip: pluginText.tooLateTip(fmtMs(it.latencyMs)) };
+    default:
+      return { text: pluginText.cannotLoad, danger: true, tip: pluginText.reason[it.status] ?? pluginText.reason.other };
+  }
+}
+
+/** 行に「!」と危険の色の縁を出すか（2.1：使えないものが1つでもある・子が止まった・応答していない） */
+export function pluginSlotAlert(sp: SlotPluginsView | null | undefined): boolean {
+  if (!sp || sp.items.length === 0) return false;
+  return sp.state === "stopped" || sp.notResponding || sp.items.some((i) => PLUGIN_PROBLEM.has(i.status));
+}
+
+/**
+ * ミキサーの行のプラグインの状態（2.1・2.7・3.12）：止まった・応答していないは危険の色と「読み直す」。
+ * 用意を待っているあいだは「用意しています」。何も無ければ null
+ */
+export function pluginRowStatus(sp: SlotPluginsView | null | undefined): { text: string; tip: string; danger: boolean; reload: boolean } | null {
+  if (!sp || sp.items.length === 0) return null;
+  if (sp.state === "stopped") return { text: pluginText.rowStopped, tip: pluginText.rowStopped, danger: true, reload: true };
+  if (sp.notResponding) return { text: pluginText.rowNotResponding, tip: pluginText.notRespondingDetail, danger: true, reload: true };
+  if (sp.state === "preparing") return { text: pluginText.rowPreparing, tip: pluginText.rowPreparing, danger: false, reload: false };
+  return null;
+}
+
+/** プラグインの入れ口の吹き出し（例「プラグイン 3つ・遅れ 12 ms」「プラグインはありません」「素通りしています」） */
+export function pluginSummary(sp: SlotPluginsView | null | undefined): string {
+  if (!sp || sp.items.length === 0) return pluginText.none;
+  const n = `プラグイン ${sp.items.length}つ`;
+  if (sp.state === "preparing") return `${n}・${pluginText.rowPreparing}`;
+  const through = sp.state !== "running" || sp.items.every((i) => i.status !== "active" || i.bypass);
+  if (through) return `${n}・${pluginText.passthrough}`;
+  return `${n}・遅れ ${fmtMs(sp.latencyMs)}`;
+}
+
+/** 小窓の状態の行（2.2 の1） */
+export function pluginDialogStatus(sp: SlotPluginsView | null | undefined): string {
+  if (!sp) return "";
+  if (sp.state === "stopped" && sp.items.length > 0) return pluginText.rowStopped;
+  if (sp.notResponding) return pluginText.notRespondingDetail;
+  if (sp.state === "preparing") return pluginText.loading;
+  return `遅れ ${sp.state === "running" ? fmtMs(sp.latencyMs) : "—"}（並びの合計は 500 ms まで）`;
+}
+
+/** 足せなかった理由（2.3） */
+export function pluginAddErrorText(e: PluginAddError | null | undefined): string | null {
+  if (!e) return null;
+  if (e.code === "too_late") return pluginText.tooLateAdd(fmtMs(e.latencyMs));
+  if (e.code === "full") return pluginText.chainFull;
+  return `${pluginText.cannotAdd}（${pluginText.reason[e.code] ?? pluginText.reason.other}）`;
+}
+
+/** 最後に探した日時（2.3。0 ならまだ） */
+/** 探している間の1行：`.vst3` を集めている間（total が 0）は、たどったフォルダの数を出す */
+export function pluginScanningText(p: PluginScanProgress): string {
+  return p.total === 0 ? pluginText.walking(p.walked) : pluginText.scanning(p.done, p.total);
+}
+
+export function pluginScannedAtText(ms: number): string {
+  if (!ms) return "まだ探していません";
+  const d = new Date(ms);
+  const p = (n: number) => String(n).padStart(2, "0");
+  return `最後に探した日時 ${d.getFullYear()}/${p(d.getMonth() + 1)}/${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
 }
 
 export const actionLabel: Record<string, string> = {

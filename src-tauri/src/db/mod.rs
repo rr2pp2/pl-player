@@ -25,6 +25,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (4, include_str!("migrations/004_legacy_text.sql")),
     (5, include_str!("migrations/005_tag_manual_edits.sql")),
     (6, include_str!("migrations/006_play_history.sql")),
+    (7, include_str!("migrations/007_plugin_states.sql")),
 ];
 
 /// 移行 4（v3.1.2）：SQL のあとに、同じトランザクションの中で走らせる Rust の処理（古い文字コードの値を直す）
@@ -223,7 +224,8 @@ mod tests {
         let before = now_ms();
         migrate(&conn).unwrap();
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 6);
+        // 4段目のプラグインで移行 7 を足したので、いちばん新しい版まで上がる
+        assert_eq!(v, MIGRATIONS.last().unwrap().0);
         let (last, count): (i64, i64) =
             conn.query_row("SELECT last_played_at, play_count FROM tracks WHERE id = 1", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
         assert_eq!((last, count), (1_700_000_000_000, 7));
@@ -280,10 +282,11 @@ mod tests {
         assert_eq!(ok, "ok");
         let fk: i64 = conn.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r.get(0)).unwrap();
         assert_eq!(fk, 0);
-        // 3.6.0 に戻すと、移行は走らず、記録はそのまま使える
+        // 3.6.0 に戻すと、移行は走らず、記録はそのまま使える（4段目のプラグインで移行 7 を足したので、今の版では 7 まで上がる。
+        // 3.6.0 の版での確かめは上の「3.5.0 の当て方」と同じ形で、6 のまま）
         migrate(&conn).unwrap();
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 6);
+        assert_eq!(v, MIGRATIONS.last().unwrap().0);
     }
 }
 

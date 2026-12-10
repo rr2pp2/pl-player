@@ -154,6 +154,22 @@ pub enum ErrorKind {
     /// 着せ替えの取り込み（v3.15.1）：もうスキンが 30 個（`skins::limits::MAX_SKINS`。設定の zip と同じ）入っているので、新しい id のスキンを入れなかった。
     /// 何も入れていない（同じ id の入れ替えは数が増えないので、この種別では断らない）
     SkinLimit,
+    /// プラグイン（VST3。4段目）：無い枠・並びの位置・見つかった一覧に無いプラグイン・プリセットの名前など、値が合わない。何も変えていない
+    PluginInvalid,
+    /// プラグイン：1つの出力に 8 つまで
+    PluginLimit,
+    /// プラグイン：その出力のプラグインが止まっているので足せない（読み直してから）
+    PluginHostStopped,
+    /// プラグイン：ほかのプラグインを足している途中
+    PluginBusy,
+    /// プラグイン：探すフォルダは 8 個まで
+    PluginFolderLimit,
+    /// プラグイン：もう探している
+    PluginScanBusy,
+    /// プラグイン：同じ名前のプリセットがある（上書きを確かめていない）
+    PluginPresetExists,
+    /// プラグイン：プリセットは 50 個まで
+    PluginPresetLimit,
     /// 上のどれにも当たらないもの（入力の誤りなど）
     Other,
 }
@@ -289,6 +305,14 @@ mod tests {
             ErrorKind::SkinZipIsSettings,
             ErrorKind::SettingsZipIsSkin,
             ErrorKind::SkinLimit,
+            ErrorKind::PluginInvalid,
+            ErrorKind::PluginLimit,
+            ErrorKind::PluginHostStopped,
+            ErrorKind::PluginBusy,
+            ErrorKind::PluginFolderLimit,
+            ErrorKind::PluginScanBusy,
+            ErrorKind::PluginPresetExists,
+            ErrorKind::PluginPresetLimit,
             ErrorKind::Other,
         ] {
             let code = serde_json::to_value(k).unwrap();

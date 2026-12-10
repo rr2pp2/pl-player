@@ -12,6 +12,7 @@ use serde::Serialize;
 use super::order::{build_order, next_pos, prev_pos, Repeat, Rng};
 use super::output_control::{OutRuntime, OutputsView};
 use super::outputs::{self, Mode, OutputsDoc};
+use super::plugin_control::{HubOut, PluginHub, PluginsView};
 use super::queue::Queue;
 use crate::audio::cable_hold::{CableHold, HoldReport, HoldStates};
 use crate::audio::{AudioEngine, Command, Event, SLOTS};
@@ -84,6 +85,8 @@ pub trait PlaybackListener: Send + Sync {
     fn on_devices_changed(&self) {}
     /// v3.8.0：出力先の設定・状態・表示のモードが変わった（変わるたびに全部を送る。13.5 の9）
     fn on_outputs(&self, _v: &OutputsView) {}
+    /// 4段目：プラグインの並び・状態が変わった（変わるたびに全部を送る。プラグインの仕様 2章）
+    fn on_plugins(&self, _v: &PluginsView) {}
 }
 
 pub(super) struct Inner {
@@ -125,6 +128,8 @@ pub struct Controller {
     pub(super) engine: AudioEngine,
     /// v3.16.0：オンの仮想ケーブルの両端を開いたままにする役（audio\cable_hold.rs）
     pub(super) cables: CableHold,
+    /// 4段目：プラグインの司令塔（playback\plugin_control.rs）。鍵の順は Inner → ここ（逆は無い）
+    pub plugins: Arc<PluginHub>,
     inner: Mutex<Inner>,
     listeners: Listeners,
 }
@@ -175,10 +180,14 @@ impl Controller {
         let ctx_index = (saved.context_index.max(0) as usize).min(ctx.len().saturating_sub(1));
         let order = build_order(ctx.len(), saved.shuffle, Some(ctx_index), &mut rng);
         let order_pos = order.iter().position(|x| *x == ctx_index).unwrap_or(0);
+        // 4段目：プラグインの司令塔。並びのある出力の子は、下で起動の裏で立てる（A39）
+        let plugins = PluginHub::start(db.clone(), engine.command_sender());
+        let plugin_keys = plugin_keys(&out_doc);
         let c = Arc::new(Self {
             db,
             engine,
             cables,
+            plugins,
             inner: Mutex::new(Inner {
                 context: ctx,
                 order,
@@ -231,6 +240,19 @@ impl Controller {
                 }
             })
             .expect("spawn playback thread");
+        // 4段目：プラグインの司令塔の知らせを画面へ（司令塔の鍵を外してから呼ばれる）
+        let weak = Arc::downgrade(&c);
+        c.plugins.set_emit(Box::new(move |o| {
+            let Some(c) = weak.upgrade() else { return };
+            match o {
+                HubOut::View(v) => c.each(|l| l.on_plugins(&v)),
+                HubOut::Notice(n) => c.notice(n),
+            }
+        }));
+        let hub = c.plugins.clone();
+        let _ = std::thread::Builder::new().name("pl-plugins-start".into()).spawn(move || {
+            hub.with(|p| p.set_outputs(plugin_keys, Instant::now()));
+        });
         // 前回の曲を、一時停止で位置だけ戻す（自動では再生しない）
         if let Some(id) = saved.track_id {
             if let Ok(Some(t)) = db::tracks::get(&c.db, id) {
@@ -808,8 +830,14 @@ impl Controller {
             }
             Event::SyncUnavailable => self.notice(Notice::info("sync_unavailable", None, None)),
             Event::DevicesChanged => self.each(|l| l.on_devices_changed()),
+            Event::OutputOpened { slot, rate } => self.plugins.with(|p| p.output_opened(slot, rate)),
         }
     }
+}
+
+/// 4段目：枠ごとのデバイスの鍵（並びはデバイスごと。プラグインの仕様 5.2）
+pub(super) fn plugin_keys(d: &OutputsDoc) -> [Option<String>; SLOTS] {
+    std::array::from_fn(|i| d.slot(i).map(|s| s.device.key()))
 }
 
 #[cfg(test)]

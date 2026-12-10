@@ -1,0 +1,13 @@
+# 試験用プラグインの本体（docs\プラグイン_仕様.md 10.2）
+[package]
+name = "pl-test-fx"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+name = "pl_test_fx"
+crate-type = ["cdylib"]
+
+[dependencies]
+vst3 = "=0.3.0"

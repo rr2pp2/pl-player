@@ -28,6 +28,8 @@ import type {
   OutputIcon,
   OutputsView,
   PickedImage,
+  PluginCatalog,
+  PluginsView,
   Playlist,
   PlaylistEntry,
   TrashReport,
@@ -164,6 +166,30 @@ export const api = {
   outputSetIcon: (slot: number, icon: OutputIcon | null) => invoke<void>("output_set_icon", { slot, icon }),
   /** デバイスの差し替え（null は既定のデバイス）。前のデバイスの設定は覚える */
   outputSetDevice: (slot: number, deviceId: string | null) => invoke<void>("output_set_device", { slot, deviceId }),
+  // プラグイン（VST3。4段目。docs\プラグイン_仕様.md 2章）。並びを書くのは Rust だけ。変わるたびに pl://plugins で全部が来る。
+  // 足す・探すは待たない（結果は pl://plugins の addError・scanning と、知らせで来る）
+  pluginsGet: () => invoke<PluginsView>("plugins_get"),
+  pluginCatalog: () => invoke<PluginCatalog>("plugin_catalog"),
+  pluginAdd: (slot: number, cid: string, path: string) => invoke<void>("plugin_add", { slot, cid, path }),
+  pluginRemove: (slot: number, index: number) => invoke<void>("plugin_remove", { slot, index }),
+  pluginMove: (slot: number, from: number, to: number) => invoke<void>("plugin_move", { slot, from, to }),
+  pluginSetBypass: (slot: number, index: number, on: boolean) => invoke<void>("plugin_set_bypass", { slot, index, on }),
+  pluginSetStrongReset: (slot: number, index: number, on: boolean) => invoke<void>("plugin_set_strong_reset", { slot, index, on }),
+  pluginOpenEditor: (slot: number, index: number) => invoke<void>("plugin_open_editor", { slot, index }),
+  pluginReload: (slot: number) => invoke<void>("plugin_reload", { slot }),
+  pluginRelocate: (slot: number, index: number) => invoke<void>("plugin_relocate", { slot, index }),
+  pluginNoticeSeen: () => invoke<void>("plugin_notice_seen"),
+  pluginScanStart: () => invoke<void>("plugin_scan_start"),
+  pluginScanCancel: () => invoke<void>("plugin_scan_cancel"),
+  /** 探すフォルダを足す（Rust がフォルダを選ぶ画面を出す）。選ばなければ false */
+  pluginFolderAdd: () => invoke<boolean>("plugin_folder_add"),
+  pluginFolderRemove: (path: string) => invoke<void>("plugin_folder_remove", { path }),
+  /** 並びを保存する。同じ名前があれば overwrite のときだけ上書き（先に画面で確かめる） */
+  pluginPresetSave: (slot: number, name: string, overwrite: boolean) => invoke<void>("plugin_preset_save", { slot, name, overwrite }),
+  pluginPresetLoad: (slot: number, name: string) => invoke<void>("plugin_preset_load", { slot, name }),
+  pluginPresetDelete: (name: string) => invoke<void>("plugin_preset_delete", { name }),
+  /** 第三者の表記（exe に埋め込んだ THIRD-PARTY-NOTICES.md） */
+  pluginNotices: () => invoke<string>("plugin_notices"),
   /** 表示のモード（通常／詳細）。音量の組がそのモードのものに入れ替わる */
   viewModeSet: (mode: ViewMode) => invoke<void>("view_mode_set", { mode }),
   /**

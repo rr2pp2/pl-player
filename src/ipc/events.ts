@@ -12,6 +12,7 @@ import type {
   LyricsFetchProgress,
   Notice,
   OutputsView,
+  PluginsView,
   SkinState,
   Snapshot,
 } from "./types";
@@ -35,6 +36,8 @@ export const EV = {
   legacyRereadDone: "pl://legacy-reread-done",
   // v3.8.0：出力先の設定・状態・表示のモード（変わるたびに全部）
   outputs: "pl://outputs",
+  // プラグイン（VST3。4段目）：並び・状態・探す進み具合（変わるたびに全部）
+  plugins: "pl://plugins",
 } as const;
 
 type Handlers = {
@@ -55,6 +58,7 @@ type Handlers = {
   legacyRereadProgress: LegacyRereadProgress;
   legacyRereadDone: LegacyRereadProgress;
   outputs: OutputsView;
+  plugins: PluginsView;
 };
 
 export function on<K extends keyof Handlers>(name: K, cb: (payload: Handlers[K]) => void): Promise<UnlistenFn> {

@@ -1,0 +1,11 @@
+# 試験用プラグインの「相方の DLL」（B22）。束の Contents\x86_64-win\ に本体と並べて置く。
+# 本体は読み込み時にこれを要るので、LoadLibraryExW（LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR）なら読め、ただの LoadLibraryW では読めない
+[package]
+name = "pl-test-companion"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+name = "pl_test_companion"
+crate-type = ["cdylib"]

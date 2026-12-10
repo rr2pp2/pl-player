@@ -3,10 +3,28 @@ import { useEffect, useRef, useState } from "react";
 import { createStore, useStore } from "../stores/store";
 import { confirmInitialFocus } from "./dialogFocus";
 
+/**
+ * 開いている小窓の重なり（後に開いたものほど上）。Escape は一番上の小窓だけが受ける。
+ * 小窓の上に確かめ・名前の入力の小窓（DialogHost）を重ねたとき、Escape で下の小窓まで閉じないため（プラグインの並びの小窓で
+ * 見つかった。聞き手の順に頼らないよう、受けた小窓は preventDefault し、受け済みの Escape は誰も受けない）
+ */
+const openModals: object[] = [];
+
 export function Modal(props: { title: string; onClose: () => void; children: any; footer?: any; small?: boolean }) {
+  const me = useRef({}).current;
+  useEffect(() => {
+    openModals.push(me);
+    return () => {
+      const i = openModals.lastIndexOf(me);
+      if (i >= 0) openModals.splice(i, 1);
+    };
+  }, [me]);
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") props.onClose();
+      if (e.key !== "Escape" || e.defaultPrevented) return;
+      if (openModals[openModals.length - 1] !== me) return;
+      e.preventDefault();
+      props.onClose();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);

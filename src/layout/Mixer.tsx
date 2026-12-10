@@ -15,7 +15,10 @@ import { useStore } from "../stores/store";
 import { Tip } from "../components/Tip";
 import { Popover } from "../components/Popover";
 import { MeterBars, MeterReadout } from "../components/Meter";
-import { IconMore, IconPlus, IconVolume, OutputIconView } from "../components/Icons";
+import { IconMore, IconPlugin, IconPlus, IconVolume, OutputIconView } from "../components/Icons";
+import { pluginRowStatus, pluginSlotAlert, pluginSummary, pluginText } from "../messages/ja";
+import { plugins } from "../stores/plugins";
+import { openPluginDialog } from "./PluginDialog";
 import { OutputStatusText, OutputVolume } from "./OutputButton";
 import { LatencyButton } from "./LatencyDialog";
 import { canAddOutput, deviceChoices, OUTPUT_ICONS, registered, slotIcon, slotName, slotTitle, type DeviceChoice } from "./outputs";
@@ -106,14 +109,23 @@ function DelayField(props: { s: OutputSlotView }) {
 }
 
 /** 行の「…」の中身 */
-function SlotMenu(props: { s: OutputSlotView; onDone: () => void }) {
+function SlotMenu(props: { s: OutputSlotView; onDone: () => void; onPlugins: () => void }) {
   const s = props.s;
+  const sp = useStore(plugins).slots[s.slot];
   const [devicesOpen, setDevicesOpen] = useState(false);
   const name = slotName(s);
   return (
     <div className="mixer-menu">
       <div className="mixer-menu-title" title={slotTitle(s)}>
         {name}
+      </div>
+      {/* プラグイン（VST3。4段目。docs\プラグイン_仕様.md 2.1）：行のボタンを3つにすると、ミキサーの最低幅で名前に 48px が
+          残らない（scripts\ui-plugins.test.mts で計算）。入れ口はここ（「…」の中）に置く */}
+      <div className="mixer-menu-field">
+        <button className="btn" onClick={props.onPlugins} title={pluginSummary(sp)}>
+          <IconPlugin /> プラグイン（VST®3）…
+        </button>
+        <span className="hint-text">{pluginSummary(sp)}</span>
       </div>
       <DelayField s={s} />
       <label className="row check-long mixer-menu-field" style={{ gap: 6 }}>
@@ -182,6 +194,9 @@ function MixerRow(props: { s: OutputSlotView }) {
   const name = slotName(s);
   const [menu, setMenu] = useState(false);
   const more = useRef<HTMLButtonElement>(null);
+  const sp = useStore(plugins).slots[s.slot];
+  const alert = pluginSlotAlert(sp);
+  const pst = pluginRowStatus(sp);
   const closeMenu = (focusBack: boolean) => {
     setMenu(false);
     if (focusBack) more.current?.focus();
@@ -224,23 +239,45 @@ function MixerRow(props: { s: OutputSlotView }) {
         </button>
         <button
           ref={more}
-          className={"icon-btn small" + (menu ? " on" : "")}
+          className={"icon-btn small" + (menu ? " on" : "") + (alert ? " plugin-alert" : "")}
           onClick={() => setMenu((o) => !o)}
-          aria-label={`${name}の設定`}
+          aria-label={`${name}の設定` + (alert ? "（プラグインに問題があります）" : "")}
           aria-haspopup="dialog"
           aria-expanded={menu}
-          title="遅らせ量・全体の音量に従う・デバイスの差し替え・アイコン・外す"
+          title={"プラグイン・遅らせ量・全体の音量に従う・デバイスの差し替え・アイコン・外す" + (sp && sp.items.length ? `\n${pluginSummary(sp)}` : "")}
         >
           <IconMore />
+          {alert ? (
+            <span className="plugin-alert-mark" aria-hidden="true">
+              !
+            </span>
+          ) : null}
         </button>
       </div>
+      {pst ? (
+        <div className={"mixer-row-plugin" + (pst.danger ? " danger" : "")} role="status">
+          <span title={pst.tip}>{pst.text}</span>
+          {pst.reload ? (
+            <button className="btn small-btn" onClick={() => api.pluginReload(s.slot).catch(fail)} aria-label={`${name}の${pluginText.reload}`}>
+              {pluginText.reload}
+            </button>
+          ) : null}
+        </div>
+      ) : null}
       <div className="mixer-row-bottom">
         <MeterBars slot={s.slot} scale label={`${name}のメーター（-60〜0 dB）`} />
         <OutputVolume slot={s} label={`${name}の音量`} />
       </div>
       {menu ? (
         <Popover anchor={more} place="below" label={`${name}の設定`} onClose={closeMenu} className="mixer-menu-pop">
-          <SlotMenu s={s} onDone={() => closeMenu(false)} />
+          <SlotMenu
+            s={s}
+            onDone={() => closeMenu(false)}
+            onPlugins={() => {
+              closeMenu(false);
+              openPluginDialog(s.slot);
+            }}
+          />
         </Popover>
       ) : null}
     </div>

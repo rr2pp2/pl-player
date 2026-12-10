@@ -3,7 +3,7 @@
 -- played_at は tracks.last_played_at と同じ表し方（1970-01-01 UTC からのミリ秒。db::now_ms）。
 -- 3.5.0 までの再生は記録が無い（tracks.play_count から作り出さない。時刻が無いので嘘になる）。
 -- 曲をライブラリから外すと、記録も一緒に消える（ON DELETE CASCADE。3.5.0 の版で外しても、表の決まりなので同じ）。
--- 古い記録は消さない（理由は README の「変更点（v3.6.0）」）。
+-- 古い記録は消さない（理由は docs\変更履歴.md の「v3.6.0」）。
 CREATE TABLE IF NOT EXISTS play_history (
     id         INTEGER PRIMARY KEY,
     track_id   INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,

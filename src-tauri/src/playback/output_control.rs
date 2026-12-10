@@ -223,10 +223,21 @@ impl Controller {
         f: impl FnOnce(&mut OutputsDoc) -> Result<(), OpError>,
         reset: Option<usize>,
     ) -> AppResult<()> {
-        let saved = {
+        self.update_outputs_reset_copy(|d| f(d).map(|_| None), reset)
+    }
+
+    /// `update_outputs_reset` に、プラグインの並びの写し（差し替え。プラグインの仕様 5.2）を足したもの。`f` が返す
+    /// (前のデバイスの鍵, 新しいデバイスの鍵) の並びを写してから、子を立て直す。`f` が断ったら何も写さない（4段目の直し：
+    /// 写すのを先にすると、差し替えが断られても写した並びと状態の行が新しい鍵に残った）
+    fn update_outputs_reset_copy(
+        &self,
+        f: impl FnOnce(&mut OutputsDoc) -> Result<Option<(String, String)>, OpError>,
+        reset: Option<usize>,
+    ) -> AppResult<()> {
+        let (saved, copy) = {
             let mut i = self.lock();
             let mut d = i.outputs.clone();
-            f(&mut d).map_err(AppError::from)?;
+            let copy = f(&mut d).map_err(AppError::from)?;
             i.outputs = d;
             if let Some(n) = reset.filter(|n| *n < SLOTS) {
                 i.out_rt[n] = OutRuntime::default();
@@ -235,11 +246,20 @@ impl Controller {
             // v3.16.0：仮想ケーブルを開いたままにする役にも同じ枠を送る（オンの枠のデバイスが変わったときだけ開け閉めする）
             self.cables.set_outputs(i.outputs.specs());
             self.apply_gains(&i);
-            i.outputs.clone()
+            (i.outputs.clone(), copy)
         };
         if let Err(e) = outputs::save(&self.db, &saved) {
             tracing::warn!("save outputs: {e}");
         }
+        // 4段目：並びはデバイスごと。外した・足した・差し替えた枠の子を止める・立てる（プラグインの仕様 5.2）。
+        // 差し替えの写しは同じ鍵の中でする（写す前に別の呼び出しが新しい鍵の枠を空の並びで決めてしまわないように）
+        let keys = super::controller::plugin_keys(&saved);
+        self.plugins.with(|p| {
+            if let Some((old, new)) = &copy {
+                p.device_replaced(old, new);
+            }
+            p.set_outputs(keys, std::time::Instant::now())
+        });
         self.publish();
         self.publish_outputs();
         Ok(())
@@ -457,7 +477,8 @@ impl Controller {
         // 実際に差し替えたときは、音声スレッドが必ず知らせ直す（同じ名前の別デバイスでも）
         let changes = self.lock().outputs.changes_device(slot, &device);
         let reset = changes.then_some(slot);
-        self.update_outputs_reset(|d| d.replace_device(slot, device, db::now_ms()), reset)
+        // 4段目：差し替え先に並びが無ければ、今の行の並びを写す（状態も写す。プラグインの仕様 5.2）。差し替えが通ったときだけ
+        self.update_outputs_reset_copy(|d| replace_noting_copy(d, slot, device, db::now_ms()), reset)
     }
 
     /// 表示のモード（通常／詳細）を変える。音量の組をそのモードのものへ入れ替える（2.4）。
@@ -509,8 +530,39 @@ impl Controller {
     }
 }
 
+/// 枠 `slot` のデバイスを差し替え、通ったら (前の鍵, 新しい鍵) を返す（プラグインの並びを写すため。同じデバイスなら None）
+fn replace_noting_copy(d: &mut OutputsDoc, slot: usize, device: DeviceRef, now_ms: i64) -> Result<Option<(String, String)>, OpError> {
+    let old = d.slot(slot).map(|s| s.device.key());
+    let new = device.key();
+    d.replace_device(slot, device, now_ms)?;
+    Ok(old.filter(|o| *o != new).map(|o| (o, new)))
+}
+
 #[cfg(test)]
 mod tests {
+    use super::replace_noting_copy;
+    use crate::playback::outputs::{DeviceRef, OpError, OutputsDoc};
+
+    fn dev(id: &str) -> DeviceRef {
+        DeviceRef { id: Some(id.into()), name: id.into() }
+    }
+
+    /// 4段目の直し（検査1回目の5）：差し替えが断られたら、プラグインの並びを写す組を返さない（写すのは通ったときだけ）。
+    /// 同じデバイスを選び直しただけでも返さない
+    #[test]
+    fn the_chain_is_copied_only_when_the_replacement_goes_through() {
+        let mut d = OutputsDoc::default();
+        d.add(dev("a")).unwrap();
+        d.add(dev("b")).unwrap();
+        let before = d.clone();
+        // 出力2で使っているデバイスへは差し替えられない
+        assert_eq!(replace_noting_copy(&mut d, 0, dev("b"), 1), Err(OpError::Duplicate));
+        assert_eq!(d, before);
+        assert_eq!(replace_noting_copy(&mut d, 0, dev("a"), 1), Ok(None));
+        assert_eq!(replace_noting_copy(&mut d, 0, dev("c"), 1), Ok(Some((dev("a").key(), dev("c").key()))));
+        assert_eq!(replace_noting_copy(&mut d, 5, dev("d"), 1), Err(OpError::NoSlot));
+    }
+
     use super::*;
 
     fn held(epoch: u64) -> Option<HoldState> {

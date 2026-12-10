@@ -3192,6 +3192,233 @@ img.skin-icon {
   }
 }
 
+/* ---------- プラグイン（VST3。4段目。docs\プラグイン_仕様.md 2章）。色は既存の変数だけ（新しい色の変数は足さない） ---------- */
+/* 行の「…」：使えないプラグインがある・子が止まった・応答していないときの縁と「!」（色だけで伝えない。幅は変えない） */
+.mixer-row .icon-btn.plugin-alert {
+  position: relative;
+  box-shadow: inset 0 0 0 1px var(--c-danger);
+}
+.plugin-alert-mark {
+  position: absolute;
+  right: 1px;
+  bottom: 0;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
+  color: var(--c-danger);
+}
+/* 行のプラグインの状態（止まった・応答していない・用意しています）と「読み直す」。出ているときだけ、行の下に1段足す */
+.mixer-row-plugin {
+  grid-row: 3;
+  grid-column: 1 / -1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--fs-small);
+  font-weight: 700;
+  color: var(--c-secondary);
+}
+.mixer-row-plugin.danger {
+  color: var(--c-danger);
+}
+.mixer-row-plugin > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.plugin-dialog {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.plugin-status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 700;
+}
+.plugin-status.danger,
+.plugin-note.danger,
+.plugin-badge.danger,
+.plugin-notices.danger {
+  color: var(--c-danger);
+}
+.plugin-list,
+.plugin-catalog,
+.plugin-presets,
+.plugin-folder-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.plugin-catalog {
+  max-height: 320px;
+  overflow: auto;
+}
+.plugin-row,
+.plugin-presets li,
+.plugin-folder-list li {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 32px;
+  padding: 2px 4px;
+  border-radius: var(--radius-small);
+}
+/* 4段目のあとの直し：状態の札は名前の下の段（.plugin-name の中）。名前は最低幅を持ち、入らなければボタンの組（.plugin-row-buttons）が次の段へ回る。
+   作者の決定 2026-12-10：行の「…」のメニューを無くし、↑ ↓・「削除」をボタンの組に、「曲が変わるとき止めて動かし直す」のチェックを札と同じ段（.plugin-sub）に出す */
+.plugin-row {
+  flex-wrap: wrap;
+}
+/* 作者の決定 2026-12-10 でボタンが 5〜6 個になり、「新しい場所から読む」があると最小の小窓（中身 480px の窓）の1行に入らない。
+   次の段へ回った組がさらに入らなければ、組の中で折り返す（はみ出さない）。行の折り返しを決める大きさは組の1行の幅のまま */
+.plugin-row-buttons {
+  flex: 0 1 auto;
+  max-width: 100%;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+}
+.plugin-row.dragging {
+  opacity: 0.7;
+}
+.plugin-handle {
+  flex: none;
+  cursor: grab;
+  color: var(--c-secondary);
+  padding: 0 4px;
+}
+.plugin-presets .plugin-title,
+.plugin-path {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* 最低幅は、名前の 96px と、下の段のチェックが1行で入る幅（文 15 字＋チェックと間）の広いほう。
+   チェックが入らない幅まで名前の欄が縮む前に、ボタンの組が次の段へ回る（作者の決定 2026-12-10） */
+.plugin-name {
+  flex: 1 1 0;
+  min-width: max(96px, calc(var(--fs-small) * 15 + 24px));
+  display: flex;
+  flex-direction: column;
+}
+.plugin-name-line,
+.plugin-name .plugin-badge {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.plugin-vendor,
+.plugin-kind {
+  margin-left: 6px;
+  font-size: var(--fs-small);
+  color: var(--c-secondary);
+}
+.plugin-badge {
+  flex: none;
+  font-size: var(--fs-small);
+  font-weight: 700;
+  color: var(--c-secondary);
+  white-space: nowrap;
+}
+/* 名前の下の段：札とチェック。並べて入らなければチェックが次の行へ回る（重ねない） */
+.plugin-sub {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0 10px;
+  min-width: 0;
+}
+.plugin-sub .plugin-badge {
+  max-width: 100%;
+}
+.plugin-strong {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  font-size: var(--fs-small);
+  color: var(--c-secondary);
+  cursor: pointer;
+}
+.plugin-strong > input {
+  flex: none;
+  margin: 0;
+}
+/* 名前の欄の最低幅で1行に入る。万一入らなくても、はみ出さずに折り返す */
+.plugin-strong > span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+/* ↑ ↓ のボタン（文字1つ。押せないときは .btn:disabled の薄さ） */
+.plugin-move {
+  min-width: 28px;
+  padding: 0 6px;
+}
+.plugin-row .btn[aria-pressed="true"] {
+  border-color: var(--c-danger);
+  color: var(--c-danger);
+}
+.plugin-pick {
+  width: 100%;
+  display: flex;
+  align-items: baseline;
+  gap: 4px;
+  padding: 6px 8px;
+  border: none;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  border-radius: var(--radius-small);
+  cursor: pointer;
+}
+.plugin-pick:hover,
+.plugin-pick:focus-visible {
+  background: var(--c-hover);
+}
+.plugin-buttons,
+.plugin-scan {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.plugin-scan-limited {
+  flex-basis: 100%;
+  margin: 0;
+}
+.plugin-empty,
+.plugin-note {
+  margin: 0;
+  color: var(--c-secondary);
+}
+/* 第三者の表記の全文（設定の「ヘルプ」のタブ。作者の決定 2026-12-10 で並びの小窓から移した） */
+.plugin-notices {
+  max-height: 360px;
+  overflow: auto;
+  margin: 0;
+  font-size: var(--fs-small);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.help-notices {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--c-border);
+  border-radius: var(--radius-small);
+}
+
 /* ---------- v3.8.0：遅れを測る（入口のボタンと小窓）。色の変数は足さない ----------
    文字は --c-primary（断り・結果）・--c-secondary（説明）・--c-danger の太字（測れませんでした・押せない理由。文でも伝える）。
    小窓の上の組み合わせは scripts\theme-contrast.mts の「小窓（0.97）」で計算している。狭い窓でも切らずに折り返す（overflow-wrap） */

@@ -10,6 +10,7 @@ pub mod metadata;
 pub mod outputs;
 pub mod playback;
 pub mod playlist;
+pub mod plugins;
 pub mod queue;
 pub mod settings;
 pub mod skins;
@@ -21,6 +22,7 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter};
 
 use crate::db::Db;
+use crate::playback::plugin_control::PluginsView;
 use crate::playback::{Controller, Notice, OutputsView, PlaybackListener, Snapshot};
 use crate::settings::store::AppSettings;
 
@@ -48,6 +50,8 @@ pub mod ev {
     pub const LEGACY_REREAD_DONE: &str = "pl://legacy-reread-done";
     /// v3.8.0：出力先の設定・状態・表示のモード（変わるたびに全部）
     pub const OUTPUTS: &str = "pl://outputs";
+    /// 4段目：プラグインの並び・状態・探す進み具合（変わるたびに全部。プラグインの仕様 2章）
+    pub const PLUGINS: &str = "pl://plugins";
 }
 
 pub struct Paths {
@@ -119,8 +123,51 @@ impl PlaybackListener for UiEmitter {
     fn on_outputs(&self, v: &OutputsView) {
         let _ = self.0.emit(ev::OUTPUTS, v);
     }
+    fn on_plugins(&self, v: &PluginsView) {
+        let _ = self.0.emit(ev::PLUGINS, v);
+    }
+}
+
+/// 選ぶ窓（ファイル・フォルダ・保存先）を作る。窓口を呼んだ窓（本体の窓）を持ち主にする（4段目のあとの直し）。
+/// 持ち主が無いと、本体を最大化しているとき選ぶ窓が本体の後ろに開いて見えなかった。持ち主があると選ぶ窓は本体の前に出て、
+/// 出ている間は本体の窓を押せない（Windows の IFileDialog::Show の作法）。tauri-plugin-dialog が画面（JS）から開くときと同じ形
+/// （プラグインの `open` の窓口も、呼んだ窓を `set_parent` に渡している）。選ぶ窓はどれもここを通す（テストがソースを見る）
+pub fn file_dialog(window: &tauri::Window) -> tauri_plugin_dialog::FileDialogBuilder<tauri::Wry> {
+    use tauri_plugin_dialog::DialogExt;
+    window.dialog().file().set_parent(window)
 }
 
 pub fn notice_error(app: &AppHandle, e: &crate::error::AppError) {
     let _ = app.emit(ev::NOTICE, Notice::error(e));
+}
+
+#[cfg(test)]
+mod tests {
+    /// 4段目のあとの直し：選ぶ窓（ファイル・フォルダ・保存先）は、どれも本体の窓を持ち主にする `file_dialog` を通す。
+    /// 直に `.dialog().file()` を作ると持ち主が無く、本体を最大化していると後ろに開いて見えない
+    #[test]
+    fn every_file_dialog_has_the_main_window_as_its_owner() {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src").join("commands");
+        let mut opened = 0;
+        let mut files: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "rs")).collect();
+        files.sort();
+        for p in &files {
+            let all = std::fs::read_to_string(p).unwrap();
+            // テストの中の文字列は数えない
+            let src = all.split("#[cfg(test)]").next().unwrap();
+            let name = p.file_name().unwrap().to_string_lossy().into_owned();
+            let picks = ["blocking_pick_file()", "blocking_pick_files()", "blocking_pick_folder()", "blocking_save_file()"].iter().map(|k| src.matches(k).count()).sum::<usize>();
+            let helper = src.matches("super::file_dialog(&window)").count();
+            assert_eq!(picks, helper, "{name}: every picker goes through file_dialog");
+            opened += helper;
+            if name == "mod.rs" {
+                assert_eq!(src.matches(".dialog()").count(), 1, "only file_dialog makes a dialog");
+                assert!(src.contains("window.dialog().file().set_parent(window)"));
+            } else {
+                assert!(!src.contains(".dialog()"), "{name}: make dialogs with file_dialog");
+            }
+        }
+        // 曲・フォルダの取り込み・画像（アルバムアート・背景）・立ち絵・アイコン・スキン（取り込み・書き出し）・設定（書き出し・読み込み）・プラグインを探すフォルダ
+        assert_eq!(opened, 10);
+    }
 }

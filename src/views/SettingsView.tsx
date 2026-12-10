@@ -2,7 +2,8 @@
 // v3.3.0：上にタブ（SettingsTabs。並びはドラッグで変えて保存）。タブの分け方：
 //   表示（テーマ・背景・曲一覧の列・再生バーのボタン・サイドバーの項目）／着せ替え／再生デバイス／
 //   ライブラリ（フォルダ・外部歌詞・起動時・ごみ箱へ移すボタン）／ネットの歌詞／キー操作（ショートカットとグローバルホットキー）／
-//   アプリ（ウィンドウ・設定のバックアップ・情報）
+//   アプリ（ウィンドウ・設定のバックアップ・情報）／
+//   ヘルプ（作者の決定 2026-12-10。プラグイン（VST®3）の保証の外の文・商標の1行・第三者の表記。SettingsHelp.tsx）
 // 最後に開いていたタブは、アプリを閉じるまで覚える（settingsTab。保存はしない）。
 // v3.4.0：表示のタブに「曲一覧のコンパクト表示」（曲一覧の列のすぐ下）と「サイドバーのアイコンの大きさ」（サイドバーの項目のすぐ下）。
 // v3.8.0：コンパクト表示を「使わない／いつも」＋チェック「窓が狭いときは自動でコンパクトにする」に作り直した。
@@ -25,6 +26,7 @@ import { HotkeyEditor, ShortcutEditor } from "../components/ShortcutEditor";
 import { confirmDialog } from "../components/Modal";
 import { IconFolder, IconFolderPlus, IconImage, IconRefresh, IconTrash, IconX } from "../components/Icons";
 import { SkinsSection } from "./SettingsSkins";
+import { HelpTab } from "./SettingsHelp";
 import { bumpSkinList } from "../stores/skin";
 import { SettingsTabs } from "./SettingsTabs";
 import { createStore } from "../stores/store";
@@ -734,6 +736,8 @@ export function SettingsView() {
             </section>
           </>
         ) : null}
+
+        {tab === "help" ? <HelpTab /> : null}
       </div>
     </div>
   );

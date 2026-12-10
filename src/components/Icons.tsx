@@ -420,3 +420,11 @@ export const IconMore = (p: P) => (
     <circle cx="19" cy="12" r="1.8" />
   </S>
 );
+/** プラグイン（VST3。4段目）：差し込みのプラグの形（着せ替えでは差し替えない） */
+export const IconPlugin = (p: P) => (
+  <S {...p}>
+    <path d="M9 3v5M15 3v5" />
+    <path d="M6 8h12v3a6 6 0 0 1-12 0z" />
+    <path d="M12 17v4" />
+  </S>
+);

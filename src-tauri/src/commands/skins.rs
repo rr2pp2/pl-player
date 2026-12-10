@@ -1,8 +1,7 @@
 //! 着せ替え（v3.2.0）の窓口。判断は skins::runtime と skins::package が持つ。
 //! 画面からはパスを受け取らない（zip はここでファイルを選ぶ画面を出して選ばせる。スキンは id、取り込みは確認の印で指す）。
 
-use tauri::AppHandle;
-use tauri_plugin_dialog::DialogExt;
+use tauri::{AppHandle, Window};
 
 use crate::error::{AppResult, ErrorKind};
 use crate::settings::store::AppSettings;
@@ -31,10 +30,8 @@ pub async fn skins_list(app: AppHandle) -> AppResult<Vec<SkinSummary>> {
 
 /// zip を選ばせて確かめる（選ばなければ None）
 #[tauri::command]
-pub async fn skins_pick_and_inspect(app: AppHandle) -> AppResult<Option<Inspection>> {
-    let picked = app
-        .dialog()
-        .file()
+pub async fn skins_pick_and_inspect(app: AppHandle, window: Window) -> AppResult<Option<Inspection>> {
+    let picked = super::file_dialog(&window)
         .set_title("スキンの zip を選ぶ")
         .add_filter("PL Player のスキン", &["zip"])
         .blocking_pick_file();
@@ -98,14 +95,12 @@ pub async fn skins_delete(app: AppHandle, id: String) -> AppResult<SkinState> {
 
 /// スキンを zip に書き出す（保存先を選ばせる。選ばなければ None）
 #[tauri::command]
-pub async fn skins_export(app: AppHandle, id: String) -> AppResult<Option<ExportReport>> {
+pub async fn skins_export(app: AppHandle, window: Window, id: String) -> AppResult<Option<ExportReport>> {
     check_id(&id)?;
     if id == names::BUILTIN_ID {
         return Err(skin_error(ErrorKind::SkinBuiltinReadonly, from_skin(&id)));
     }
-    let picked = app
-        .dialog()
-        .file()
+    let picked = super::file_dialog(&window)
         .set_title("スキンを書き出す")
         .set_file_name(format!("{id}.zip"))
         .add_filter("PL Player のスキン", &["zip"])

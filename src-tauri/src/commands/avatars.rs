@@ -3,8 +3,7 @@
 //! 立ち絵は id で指す）。画面へ返す画像のパスは、Rust が `avatars\<id>\`・`skins\<id>\` の中で確かめたものだけ。
 //! ファイルを選ぶ画面（blocking）を出す間、どの鍵も持たない。
 
-use tauri::AppHandle;
-use tauri_plugin_dialog::DialogExt;
+use tauri::{AppHandle, Window};
 
 use crate::error::{AppResult, ErrorKind};
 use crate::skins::avatars::{self, AvatarList, AvatarSummary, PickedImage, Slot};
@@ -28,7 +27,7 @@ pub async fn avatars_list(app: AppHandle) -> AppResult<AvatarList> {
 
 /// 画像を選ばせて確かめる（`slot` は "playing" か "stopped"。選ばなければ None）。確かめた画像は作るまで Rust が持つ
 #[tauri::command]
-pub async fn avatars_pick_image(app: AppHandle, slot: String) -> AppResult<Option<PickedImage>> {
+pub async fn avatars_pick_image(app: AppHandle, window: Window, slot: String) -> AppResult<Option<PickedImage>> {
     let slot = Slot::parse(&slot).ok_or_else(|| skin_error(ErrorKind::Other, from_skin(&slot)))?;
     let title = match slot {
         Slot::Playing => "立ち絵：再生中の絵を選ぶ",
@@ -36,7 +35,7 @@ pub async fn avatars_pick_image(app: AppHandle, slot: String) -> AppResult<Optio
     };
     // 選ぶ画面を出す前に世代を控える（選んでいる間・確かめている間に小窓が取り消されたら、届いた画像は捨てる）
     let generation = runtime::pick_generation(&app);
-    let picked = app.dialog().file().set_title(title).add_filter("画像（PNG・WebP・GIF）", &["png", "webp", "gif"]).blocking_pick_file();
+    let picked = super::file_dialog(&window).set_title(title).add_filter("画像（PNG・WebP・GIF）", &["png", "webp", "gif"]).blocking_pick_file();
     let Some(src) = picked.and_then(|f| f.into_path().ok()) else {
         return Ok(None);
     };

@@ -1027,6 +1027,55 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp);
     }
 
+    /// 4段目（プラグインの仕様 5.1・5.5・10.1）：書き出した zip に、プラグインの並び・プリセット・一覧・状態が入らない。
+    /// 読み込んでも、この PC の並び・状態・プリセットは変わらない
+    #[test]
+    fn plugins_are_neither_exported_nor_changed_by_import() {
+        use crate::plugins::store as ps;
+        let tmp = tmp_dir("plugins");
+        let a = Db::open_memory("backup_plugins_a").unwrap();
+        let blob = crate::plugins::wire::StateBlob { component: "UExVR0lO".into(), controller: None };
+        let sid = ps::state_put(&a, None, &blob).unwrap();
+        let mut doc = ps::PluginsDoc { notice_seen: true, folders: vec![r"D:\VST3".into()], ..Default::default() };
+        let item = ps::ChainItem {
+            cid: "000000000000000000000000000000AA".into(),
+            path: r"C:\VST3\A.vst3".into(),
+            name: "MarkerName".into(),
+            vendor: "v".into(),
+            version: "1".into(),
+            bypass: false,
+            strong_reset: false,
+            state_id: Some(sid),
+            uid: 0,
+        };
+        doc.chains.insert("default".into(), vec![item.clone()]);
+        ps::save_doc(&a, &doc).unwrap();
+        let presets = ps::PresetsDoc { presets: vec![ps::Preset { name: "PresetMarker".into(), saved_at: 1, items: vec![] }], ..Default::default() };
+        ps::save_presets(&a, &presets).unwrap();
+        ps::save_catalog(&a, &ps::CatalogDoc { scanned_at: 5, ..Default::default() }).unwrap();
+        let zip_path = tmp.join("backup.zip");
+        export(&a, &AppSettings::default(), &tmp.join("bgs"), &nd(), &zip_path).unwrap();
+        let entries = zip::read(&mut fs::File::open(&zip_path).unwrap(), &|_| true).unwrap();
+        for e in &entries {
+            let text = String::from_utf8_lossy(&e.data);
+            for needle in ["MarkerName", "PresetMarker", "UExVR0lO", "plugin_catalog", "plugin_presets", "noticeSeen", r"D:\VST3"] {
+                assert!(!text.contains(needle), "{} contains {needle}", e.name);
+            }
+        }
+        // 読み込む PC にも並びがある：読み込んでも変わらない
+        let b = Db::open_memory("backup_plugins_b").unwrap();
+        let sid_b = ps::state_put(&b, None, &blob).unwrap();
+        let mut doc_b = ps::PluginsDoc::default();
+        doc_b.chains.insert("default".into(), vec![ps::ChainItem { state_id: Some(sid_b), ..item }]);
+        ps::save_doc(&b, &doc_b).unwrap();
+        ps::save_presets(&b, &presets).unwrap();
+        import(&b, &zip_path, &tmp.join("bgs2"), &nd()).unwrap();
+        assert_eq!(ps::load_doc(&b), doc_b.sanitize());
+        assert_eq!(ps::state_get(&b, sid_b), Some(blob));
+        assert_eq!(ps::load_presets(&b, &mut Default::default()).presets.len(), 1);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
     fn tmp_dir(tag: &str) -> std::path::PathBuf {
         let d = crate::test_tmp().join(format!("plp-backup-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);

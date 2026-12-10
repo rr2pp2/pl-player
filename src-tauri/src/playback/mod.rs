@@ -4,6 +4,7 @@ pub mod controller;
 pub mod order;
 pub mod output_control;
 pub mod outputs;
+pub mod plugin_control;
 pub mod queue;
 mod state;
 

@@ -4,8 +4,7 @@ use std::path::Path;
 
 use rusqlite::OptionalExtension;
 use serde::Serialize;
-use tauri::{AppHandle, Emitter, State};
-use tauri_plugin_dialog::DialogExt;
+use tauri::{AppHandle, Emitter, State, Window};
 
 use super::{ev, AppState};
 use crate::db::Db;
@@ -198,10 +197,8 @@ pub(crate) fn with_resume<R, T>(release: impl FnOnce() -> Option<R>, resume: imp
 
 /// 画像を選ぶ（アルバムアート・背景で共用）
 #[tauri::command]
-pub async fn pick_image(app: AppHandle, title: Option<String>) -> AppResult<Option<String>> {
-    let picked = app
-        .dialog()
-        .file()
+pub async fn pick_image(window: Window, title: Option<String>) -> AppResult<Option<String>> {
+    let picked = super::file_dialog(&window)
         .set_title(title.unwrap_or_else(|| "画像を選ぶ".into()))
         .add_filter("画像", &["png", "jpg", "jpeg", "webp"])
         .blocking_pick_file();

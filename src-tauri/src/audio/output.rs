@@ -10,6 +10,8 @@
 //!   世代を返す。3.7.0 の `flush` は Mutex を握り、コールバックは `try_lock` に失敗すると数えずに無音を出していた（通し番号が狂う）
 //! - メーター（13.5 の13）：音量を掛けたあと・±1 に切り詰める前の左右の最大を、原子変数に fetch_max で溜める
 //! - 時刻の記録：コールバックごとに（そのコールバックの最初のフレームの番号, callback, playback）を音声スレッドへ渡す
+//! - 音の穴の数え（プラグインの仕様 9章の1。開発台帳の B25）：門のあと・一時停止でないのに輪が足りず無音で出したフレームを、
+//!   枠ごとの原子変数（`CallbackCounts`）に fetch_add で足す。この門で最初の音を出す前の穴（鳴り始めの欠け）は別に数える
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -30,11 +32,17 @@ pub const SLOTS: usize = 3;
 pub struct SlotShared {
     gain_bits: AtomicU32,
     peak: [AtomicU32; 2],
+    /// 音の穴の数え（9章の1）。コールバックが足し、音声スレッドが1分ごとに読んで 0 に戻す
+    pub counts: CallbackCounts,
 }
 
 impl SlotShared {
     fn new(gain: f32) -> Self {
-        Self { gain_bits: AtomicU32::new(gain.to_bits()), peak: [AtomicU32::new(0), AtomicU32::new(0)] }
+        Self {
+            gain_bits: AtomicU32::new(gain.to_bits()),
+            peak: [AtomicU32::new(0), AtomicU32::new(0)],
+            counts: CallbackCounts::default(),
+        }
     }
     pub fn gain(&self) -> f32 {
         f32::from_bits(self.gain_bits.load(Ordering::Relaxed))
@@ -69,6 +77,72 @@ impl OutputBank {
             }
         }
         out
+    }
+
+    /// 音の穴の数え（9章の1）を枠ごとに読んで 0 に戻す
+    pub fn take_counts(&self) -> [CallbackTally; SLOTS] {
+        std::array::from_fn(|i| self.slots[i].counts.take())
+    }
+}
+
+/// コールバック1回ぶんの結果（9章の1 の数えに使う）
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Rendered {
+    /// 輪から読んで書いたフレーム
+    pub played: usize,
+    /// 音の穴：門より後なのに、輪が足りずに書かなかった（無音で出した）フレーム。門より前・一時停止中・門の無い間は数えない
+    pub hole: usize,
+    /// その穴は、この門で最初の音を出す前のもの（鳴り始めの欠け。門を開いた直後・入り直し・途中参加で、
+    /// 頭の L と先に書く量を通しきれなかった分）。穴が無ければ false
+    pub before_first: bool,
+}
+
+/// 音の穴の数え（プラグインの仕様 9章の1。開発台帳の B25）。**コールバックは `note` で原子変数に足すだけ**
+/// （確保・ロック・ログ・システムコールをしない）
+#[derive(Debug, Default)]
+pub struct CallbackCounts {
+    /// 途中の穴：この門で音を出し始めたあとの穴（穴の出たコールバックの数とフレーム数）
+    gaps: AtomicU64,
+    gap_frames: AtomicU64,
+    /// 鳴り始めの欠け：この門で最初の音を出す前の穴
+    start_gaps: AtomicU64,
+    start_gap_frames: AtomicU64,
+    /// 輪から読んで鳴らしたフレーム（その間、実際に鳴っていたかを見るため）
+    played: AtomicU64,
+}
+
+/// `CallbackCounts` を読んだもの
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CallbackTally {
+    pub gaps: u64,
+    pub gap_frames: u64,
+    pub start_gaps: u64,
+    pub start_gap_frames: u64,
+    pub played: u64,
+}
+
+impl CallbackCounts {
+    /// コールバック1回ぶんを足す（コールバックの中から呼ぶ。原子変数だけ）
+    pub(crate) fn note(&self, r: Rendered) {
+        if r.played > 0 {
+            self.played.fetch_add(r.played as u64, Ordering::Relaxed);
+        }
+        if r.hole > 0 {
+            let (n, f) = if r.before_first { (&self.start_gaps, &self.start_gap_frames) } else { (&self.gaps, &self.gap_frames) };
+            n.fetch_add(1, Ordering::Relaxed);
+            f.fetch_add(r.hole as u64, Ordering::Relaxed);
+        }
+    }
+
+    /// 読んで 0 に戻す（音声スレッド）
+    pub fn take(&self) -> CallbackTally {
+        CallbackTally {
+            gaps: self.gaps.swap(0, Ordering::Relaxed),
+            gap_frames: self.gap_frames.swap(0, Ordering::Relaxed),
+            start_gaps: self.start_gaps.swap(0, Ordering::Relaxed),
+            start_gap_frames: self.start_gap_frames.swap(0, Ordering::Relaxed),
+            played: self.played.swap(0, Ordering::Relaxed),
+        }
     }
 }
 
@@ -148,7 +222,8 @@ impl OpenFail {
 
 /// 開いている出力1本（音声スレッドが持つ。開くのは別のスレッドで、開けたものを音声スレッドへ渡す）
 pub struct OutputStream {
-    stream: cpal::Stream,
+    /// 開いたストリーム。テストで作る出力（`test_pair`）だけ None（デバイスを開かない）
+    stream: Option<cpal::Stream>,
     producer: Producer<f32>,
     timing: Consumer<Timing>,
     shared: Arc<StreamShared>,
@@ -236,7 +311,7 @@ impl OutputStream {
         let q2 = qpc_now_ns();
         let now_diff_ns = (q1 / 2 + q2 / 2) as i64 - now as i64;
         Ok(Self {
-            stream,
+            stream: Some(stream),
             producer,
             timing: timing_rx,
             shared,
@@ -298,7 +373,166 @@ impl OutputStream {
 
     /// 止める（デバイスを手放すのは drop のとき）
     pub fn pause_stream(&self) {
-        let _ = self.stream.pause();
+        if let Some(s) = &self.stream {
+            let _ = s.pause();
+        }
+    }
+
+    /// テストだけ：デバイスを開かない出力と、コールバックの代わりにその輪を読む口（プラグインの仕様 10.1 の `audio::lane`）。
+    /// 2段目の結合テスト（`audio::plugin_testkit`）も使うので、機能 `test-support` のときも入る（配る版には入らない）
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn test_pair(rate: u32, channels: usize) -> (Self, TestSink) {
+        let capacity = (rate as usize / 2).max(4096) * channels;
+        let (producer, consumer) = RingBuffer::<f32>::new(capacity);
+        let (timing_tx, timing_rx) = RingBuffer::<Timing>::new(4096);
+        let shared = Arc::new(StreamShared { gen: AtomicU64::new(0), acked: AtomicU64::new(0), base: AtomicU64::new(NO_BASE) });
+        let s = Self {
+            stream: None,
+            producer,
+            timing: timing_rx,
+            shared: shared.clone(),
+            rate,
+            channels,
+            capacity,
+            serial: 0,
+            resolved_id: None,
+            name: String::new(),
+            kind: "speaker",
+            now_diff_ns: 0,
+            gen: 0,
+        };
+        let device = Renderer::new(channels, 1);
+        (s, TestSink { consumer, timing: timing_tx, shared, channels, rate, device, counts: None })
+    }
+}
+
+/// テストだけ：`OutputStream::test_pair` の、コールバックの側の代わり
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) struct TestSink {
+    consumer: Consumer<f32>,
+    timing: Producer<Timing>,
+    shared: Arc<StreamShared>,
+    // 読むのは `frames` だけ（ユニットテストだけが使う。結合テストの組み立てでは使わない）
+    #[cfg_attr(not(test), allow(dead_code))]
+    channels: usize,
+    rate: u32,
+    /// 本物のコールバックの中身（`render` で使う。開発台帳の B13）
+    device: Renderer,
+    /// 本物のコールバックと同じく、音の穴を数える枠（`count_into`。9章の1。開発台帳の B25）
+    counts: Option<(Arc<OutputBank>, usize)>,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl TestSink {
+    /// 10ms ごとのコールバックの記録を `count` 回ぶん足す（`start_ns` にフレーム 0 が鳴る。出力の遅れは 0）
+    pub(crate) fn feed_timing(&mut self, start_ns: u64, count: u64) {
+        let per = (self.rate / 100) as u64;
+        for i in 0..count {
+            let t = start_ns + i * 10_000_000;
+            let _ = self.timing.push(Timing { frames_before: i * per, callback_ns: t, playback_ns: t });
+        }
+    }
+    /// 時刻の記録を1つ足す（`frames_before` は、次に `render` が書くフレーム。`render` の前に呼ぶ。
+    /// cpal の知らせと実際に鳴る時刻を別々に作るテストのため。開発台帳の B15）
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn push_timing(&mut self, callback_ns: u64, playback_ns: u64) {
+        let _ = self.timing.push(Timing { frames_before: self.device.frames_total, callback_ns, playback_ns });
+    }
+    /// `render` と同じく本物のコールバックの中身で `n` フレームぶん書き、書かなかったフレームも無音にして、左の音だけを返す
+    /// （並びの位置がフレームの番号と合う。開発台帳の B15）
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn render_left(&mut self, n: usize) -> Vec<f32> {
+        let ch = self.channels.max(1);
+        let mut left = vec![0.0f32; n];
+        let r = self.device.render(n, &self.shared, false, 1.0, &mut self.consumer, &mut |i, v| {
+            if i % ch == 0 {
+                left[i / ch] = v;
+            }
+        });
+        self.note(r);
+        left
+    }
+    /// ここから、本物のコールバックと同じく、音の穴を枠 `slot` の数え（`OutputBank` の `CallbackCounts`）に足す
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn count_into(&mut self, bank: Arc<OutputBank>, slot: usize) {
+        self.counts = Some((bank, slot));
+    }
+    fn note(&self, r: Rendered) {
+        if let Some((bank, slot)) = &self.counts {
+            bank.slots[*slot].counts.note(r);
+        }
+    }
+    /// コールバックが輪を空にして世代を返したことにする
+    pub(crate) fn ack_flush(&mut self) {
+        let all = self.consumer.slots();
+        if let Ok(c) = self.consumer.read_chunk(all) {
+            c.commit_all();
+        }
+        self.shared.acked.store(self.shared.gen.load(Ordering::Acquire), Ordering::Release);
+    }
+    /// 輪の最初のサンプルを鳴らすフレーム（決まっていなければ None）
+    pub(crate) fn base(&self) -> Option<u64> {
+        let b = self.shared.base.load(Ordering::Acquire);
+        (b != NO_BASE).then_some(b)
+    }
+    /// 輪の中身を全部取り出す（左右を交互に。出力のチャンネル数が 2 のとき）
+    pub(crate) fn drain(&mut self) -> Vec<f32> {
+        let all = self.consumer.slots();
+        let mut out = Vec::with_capacity(all);
+        if let Ok(c) = self.consumer.read_chunk(all) {
+            let (a, b) = c.as_slices();
+            out.extend_from_slice(a);
+            out.extend_from_slice(b);
+            c.commit_all();
+        }
+        out
+    }
+    /// 輪に入っているフレーム数
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn frames(&self) -> usize {
+        self.consumer.slots() / self.channels.max(1)
+    }
+    /// 輪から `frames` フレームまでを取り出す（コールバックがそれだけ読んだことにする。輪に無ければ有るだけ）
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn read(&mut self, frames: usize) -> Vec<f32> {
+        let n = (frames * self.channels.max(1)).min(self.consumer.slots());
+        let mut out = Vec::with_capacity(n);
+        if let Ok(c) = self.consumer.read_chunk(n) {
+            let (a, b) = c.as_slices();
+            out.extend_from_slice(a);
+            out.extend_from_slice(b);
+            c.commit_all();
+        }
+        out
+    }
+    /// 本物のコールバックの中身（`Renderer`）を、次に書くフレームを `frame` にして使い始める（開発台帳の B13）
+    pub(crate) fn start_device(&mut self, frame: u64) {
+        self.device.frames_total = frame;
+    }
+    /// 本物のコールバックの中身（`Renderer`）で `n` フレームぶん書く（門・遅れた分の読み捨て・世代を空にして返すのは
+    /// コールバックと同じ。音量 1・フェードなし）。輪から読んで書いたフレームの音（左右を交互に）を `out` に足し、
+    /// 門より後なのに輪が足りずに無音で出したフレーム数（音の穴）を返す（開発台帳の B13）。
+    /// 穴は書いたフレームを外から見て数え、本物のコールバックが数える穴（`Rendered::hole`。9章の1・B25）と同じかを毎回確かめる
+    pub(crate) fn render(&mut self, n: usize, out: &mut Vec<f32>) -> usize {
+        let ch = self.channels.max(1);
+        let first = self.device.frames_total;
+        let mut buf = vec![0.0f32; n * ch];
+        let mut wrote = vec![false; n];
+        let r = self.device.render(n, &self.shared, false, 1.0, &mut self.consumer, &mut |i, v| {
+            buf[i] = v;
+            wrote[i / ch] = true;
+        });
+        self.note(r);
+        for (i, w) in wrote.iter().enumerate() {
+            if *w {
+                out.extend_from_slice(&buf[i * ch..(i + 1) * ch]);
+            }
+        }
+        let base = self.shared.base.load(Ordering::Acquire);
+        let holes = if base == NO_BASE { 0 } else { (0..n).filter(|&i| first + i as u64 >= base && !wrote[i]).count() };
+        assert_eq!(holes, r.hole, "the callback counted a different hole than the frames it wrote ({r:?})");
+        assert_eq!(wrote.iter().filter(|w| **w).count(), r.played, "played frames ({r:?})");
+        holes
     }
 }
 
@@ -326,10 +560,23 @@ struct Renderer {
     fade_origin: u64,
     /// 最後に見た base（変わったら新しい門）
     last_base: u64,
+    /// この門（世代と base）で、輪から音を出した。出す前の穴は「鳴り始めの欠け」として別に数える（9章の1。開発台帳の B25）
+    heard: bool,
 }
 
 impl Renderer {
-    /// `n` フレームぶんを `put(フレームの中の位置, サンプルの値)` で書く。書かない所は呼び出し側が無音で埋めておく
+    fn new(channels: usize, fade_frames: u64) -> Self {
+        Self { channels, fade_frames, frames_total: 0, acked: 0, popped: 0, fade_origin: 0, last_base: NO_BASE, heard: false }
+    }
+
+    /// 書かなかったフレーム `hole` を、穴として返す（音を出していなければ鳴り始めの欠け）
+    fn missed(&self, hole: usize) -> Rendered {
+        Rendered { played: 0, hole, before_first: hole > 0 && !self.heard }
+    }
+
+    /// `n` フレームぶんを `put(フレームの中の位置, サンプルの値)` で書く。書かない所は呼び出し側が無音で埋めておく。
+    /// 書いたフレームと、門より後なのに輪が足りずに書かなかったフレーム（音の穴）を返す（9章の1。開発台帳の B25）。
+    /// 一時停止中・門の無い間（`NO_BASE`：入り直し・曲の切り替え・シーク・曲の終わりのあと・開いた直後）・門より前は穴にしない
     fn render(
         &mut self,
         n: usize,
@@ -338,7 +585,7 @@ impl Renderer {
         gain: f32,
         consumer: &mut Consumer<f32>,
         put: &mut dyn FnMut(usize, f32),
-    ) {
+    ) -> Rendered {
         let ch = self.channels.max(1);
         let p = self.frames_total;
         self.frames_total += n as u64;
@@ -351,21 +598,25 @@ impl Renderer {
             self.popped = 0;
             self.acked = gen;
             self.last_base = NO_BASE;
+            self.heard = false;
             shared.acked.store(gen, Ordering::Release);
         }
         if paused {
-            return;
+            return Rendered::default();
         }
         // 輪の中身を先に見てから base を読む（書く側は base を決めてから書く）
         let mut avail = (consumer.slots() / ch) as u64;
         let base = shared.base.load(Ordering::Acquire);
         if base == NO_BASE {
-            return;
+            return Rendered::default();
         }
         if base != self.last_base {
             self.last_base = base;
             self.fade_origin = base;
+            self.heard = false;
         }
+        // このコールバックの中で、門のフレームの位置（これより前は穴に数えない）
+        let gate = base.saturating_sub(p).min(n as u64) as usize;
         let mut read_abs = base + self.popped;
         // 遅れた分は読み捨てる（開くのが遅れた・輪が空になった）
         if read_abs < p {
@@ -381,14 +632,15 @@ impl Renderer {
                 self.fade_origin = read_abs;
             }
             if read_abs < p {
-                return;
+                // 遅れた分を読み捨てても、まだ輪が足りない：このコールバックは全部が穴（門より後）
+                return self.missed(n);
             }
         }
         // 門より前は無音
         let first = (read_abs - p).min(n as u64) as usize;
         let m = ((n - first) as u64).min(avail) as usize;
         if m == 0 {
-            return;
+            return self.missed(n - gate);
         }
         if let Ok(chunk) = consumer.read_chunk(m * ch) {
             let (a, b) = chunk.as_slices();
@@ -402,7 +654,11 @@ impl Renderer {
             }
             chunk.commit_all();
             self.popped += m as u64;
+            self.heard = true;
+            // 書いたのは門より後の [first, first + m)。first は門の位置より前にならないので、残りは書いた分のあとの穴
+            return Rendered { played: m, hole: (n - gate).saturating_sub(m), before_first: false };
         }
+        self.missed(n - gate)
     }
 }
 
@@ -418,7 +674,7 @@ where
     let CallbackParts { channels, fade_frames, slot, serial, shared, bank, mut consumer, mut timing } = parts;
     let ch = channels.max(1);
     let silence = T::from_sample(0.0f32);
-    let mut r = Renderer { channels: ch, fade_frames, frames_total: 0, acked: 0, popped: 0, fade_origin: 0, last_base: NO_BASE };
+    let mut r = Renderer::new(ch, fade_frames);
     let data_cb = move |data: &mut [T], info: &cpal::OutputCallbackInfo| {
         let n = data.len() / ch;
         let ts = info.timestamp();
@@ -432,7 +688,7 @@ where
         let gain = sh.gain();
         let paused = bank.paused.load(Ordering::Relaxed);
         let (mut pl, mut pr) = (0.0f32, 0.0f32);
-        r.render(n, &shared, paused, gain, &mut consumer, &mut |idx, v| {
+        let done = r.render(n, &shared, paused, gain, &mut consumer, &mut |idx, v| {
             let c = idx % ch;
             let m = meter_value(v);
             if c == 0 {
@@ -449,6 +705,8 @@ where
         });
         store_peak(&sh.peak[0], pl);
         store_peak(&sh.peak[1], pr);
+        // 9章の1 の数え：原子変数に足すだけ
+        sh.counts.note(done);
     };
     let err_cb = move |err: cpal::Error| {
         // コールバックの中では待たない。種類だけを音声スレッドへ流す
@@ -466,7 +724,97 @@ mod tests {
     fn parts(ch: usize, cap: usize) -> (Renderer, Arc<StreamShared>, Producer<f32>, Consumer<f32>) {
         let (p, c) = RingBuffer::<f32>::new(cap * ch);
         let shared = Arc::new(StreamShared { gen: AtomicU64::new(0), acked: AtomicU64::new(0), base: AtomicU64::new(NO_BASE) });
-        (Renderer { channels: ch, fade_frames: 1, frames_total: 0, acked: 0, popped: 0, fade_origin: 0, last_base: NO_BASE }, shared, p, c)
+        (Renderer::new(ch, 1), shared, p, c)
+    }
+
+    /// 本物のコールバックの中身で `n` フレームぶん書き、結果（鳴らしたフレームと穴）だけを返す
+    fn tally(r: &mut Renderer, s: &StreamShared, c: &mut Consumer<f32>, n: usize, paused: bool) -> Rendered {
+        r.render(n, s, paused, 1.0, c, &mut |_, _| {})
+    }
+
+    fn played(m: usize) -> Rendered {
+        Rendered { played: m, hole: 0, before_first: false }
+    }
+
+    /// 9章の1（開発台帳の B25）：門より後なのに輪が足りないフレームだけが穴。門が無い間・門より前は穴にしない。
+    /// 音を出し始めたあとの穴は「途中」、遅れた分を読み捨てて合わせ直しても足りない道も穴
+    #[test]
+    fn holes_are_counted_only_after_the_gate() {
+        let (mut r, s, mut p, mut c) = parts(1, 64);
+        // 門が無い（開いた直後・入り直し・曲の終わりのあと）：輪に何があっても、空でも穴にしない
+        assert_eq!(tally(&mut r, &s, &mut c, 4, false), Rendered::default());
+        let _ = p.push_partial_slice(&[1.0]);
+        assert_eq!(tally(&mut r, &s, &mut c, 4, false), Rendered::default());
+        // 門：フレーム 10 から。輪の中身（門の前に書いた 1 つ）はフレーム 10 で鳴る
+        s.base.store(10, Ordering::Release);
+        let _ = p.push_partial_slice(&[2.0, 3.0, 4.0, 5.0, 6.0]);
+        // フレーム 8..12：門より前の 2 つは穴ではない。門から 2 つ鳴らす
+        assert_eq!(tally(&mut r, &s, &mut c, 4, false), played(2));
+        // フレーム 12..16：残り 4 つ
+        assert_eq!(tally(&mut r, &s, &mut c, 4, false), played(4));
+        // フレーム 16..20：輪が空 → 途中の穴
+        assert_eq!(tally(&mut r, &s, &mut c, 4, false), Rendered { played: 0, hole: 4, before_first: false });
+        // 遅れて 2 つ来た（フレーム 16,17 の分）：読み捨ててもまだ足りない → 全部が穴
+        let _ = p.push_partial_slice(&[7.0, 8.0]);
+        assert_eq!(tally(&mut r, &s, &mut c, 4, false), Rendered { played: 0, hole: 4, before_first: false });
+        // フレーム 24..28 の分まで来た：遅れた分を読み捨てて、今のフレームから鳴らす。途中で輪が尽きたら、残りが穴
+        let _ = p.push_partial_slice(&[9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0]);
+        assert_eq!(tally(&mut r, &s, &mut c, 6, false), Rendered { played: 2, hole: 4, before_first: false });
+        // 一時停止中は、輪が空でも穴にしない
+        assert_eq!(tally(&mut r, &s, &mut c, 4, true), Rendered::default());
+    }
+
+    /// 9章の1（B25）：門を開いて最初の音を出す前の穴は「鳴り始めの欠け」として別にする。入り直す（世代を上げる）・
+    /// 門を開け直すと、また鳴り始めから数える。同じコールバックで音を出したあとの穴は途中の穴
+    #[test]
+    fn a_gap_before_the_first_sound_is_a_start_gap() {
+        let (mut r, s, mut p, mut c) = parts(1, 64);
+        // 門の位置がコールバックの途中（フレーム 2）で、輪が空：門の後の 2 つだけが、鳴り始めの欠け
+        s.base.store(2, Ordering::Release);
+        assert_eq!(tally(&mut r, &s, &mut c, 4, false), Rendered { played: 0, hole: 2, before_first: true });
+        // 少し来たが、遅れた分を読み捨てると足りない：まだ鳴り始めの欠け
+        let _ = p.push_partial_slice(&[1.0, 2.0]);
+        assert_eq!(tally(&mut r, &s, &mut c, 4, false), Rendered { played: 0, hole: 4, before_first: true });
+        // 来た（フレーム 4..10 の分）：遅れた分を読み捨ててから鳴らし、その後ろの穴は途中の穴
+        let _ = p.push_partial_slice(&[3.0, 4.0, 5.0, 6.0, 7.0, 8.0]);
+        assert_eq!(tally(&mut r, &s, &mut c, 4, false), Rendered { played: 2, hole: 2, before_first: false });
+        assert_eq!(tally(&mut r, &s, &mut c, 4, false), Rendered { played: 0, hole: 4, before_first: false });
+        // 入り直し（世代を上げ、門を消す）：輪を空にして世代を返す間は穴にしない
+        s.base.store(NO_BASE, Ordering::Release);
+        s.gen.store(1, Ordering::Release);
+        assert_eq!(tally(&mut r, &s, &mut c, 4, false), Rendered::default());
+        // 新しい門（フレーム 20。今のコールバックの頭）で、まだ輪が空：また鳴り始めの欠け
+        s.base.store(20, Ordering::Release);
+        assert_eq!(tally(&mut r, &s, &mut c, 4, false), Rendered { played: 0, hole: 4, before_first: true });
+        // 門の位置がこのコールバックの途中（フレーム 30。コールバックは 28..32）で、音を出してから輪が尽きた：途中の穴
+        s.base.store(NO_BASE, Ordering::Release);
+        s.gen.store(2, Ordering::Release);
+        assert_eq!(tally(&mut r, &s, &mut c, 4, false), Rendered::default());
+        s.base.store(30, Ordering::Release);
+        let _ = p.push_partial_slice(&[1.0]);
+        assert_eq!(tally(&mut r, &s, &mut c, 4, false), Rendered { played: 1, hole: 1, before_first: false });
+        // 門がこのコールバックより後（フレーム 40。コールバックは 32..36）：輪が空でも穴にしない
+        s.base.store(NO_BASE, Ordering::Release);
+        s.gen.store(3, Ordering::Release);
+        s.base.store(40, Ordering::Release);
+        assert_eq!(tally(&mut r, &s, &mut c, 4, false), Rendered::default());
+    }
+
+    /// 9章の1（B25）：コールバックは原子変数に足すだけ。途中の穴と鳴り始めの欠けを分けて、回数（コールバックの数）と
+    /// フレーム数を持つ。音声スレッドが読むと 0 に戻る。枠ごとに別
+    #[test]
+    fn callback_counts_add_up_and_reset() {
+        let bank = OutputBank::new();
+        let k = &bank.slots[2].counts;
+        k.note(played(480));
+        k.note(Rendered { played: 100, hole: 380, before_first: false });
+        k.note(Rendered { played: 0, hole: 480, before_first: false });
+        k.note(Rendered { played: 0, hole: 480, before_first: true });
+        k.note(Rendered::default());
+        let got = bank.take_counts();
+        assert_eq!(got[2], CallbackTally { gaps: 2, gap_frames: 860, start_gaps: 1, start_gap_frames: 480, played: 580 });
+        assert_eq!(got[0], CallbackTally::default());
+        assert_eq!(bank.take_counts()[2], CallbackTally::default());
     }
 
     fn run(r: &mut Renderer, s: &StreamShared, c: &mut Consumer<f32>, n: usize, ch: usize, paused: bool, gain: f32) -> Vec<f32> {

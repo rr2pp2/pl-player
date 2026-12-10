@@ -178,6 +178,9 @@ export const SETTINGS_TABS = [
   { id: "lyrics", label: "ネットの歌詞" },
   { id: "keys", label: "キー操作" },
   { id: "app", label: "アプリ" },
+  // 作者の決定 2026-12-10：プラグイン（VST®3）の保証の外の文・商標の1行・第三者の表記を、並びの小窓の下の端から移した（SettingsHelp.tsx）。
+  // 保存した並びに無いので、前の版の並びでは「アプリ」のすぐ後ろに入る（mergeTabOrder）
+  { id: "help", label: "ヘルプ" },
 ] as const;
 
 export const DEFAULT_TAB_ORDER: string[] = SETTINGS_TABS.map((t) => t.id);

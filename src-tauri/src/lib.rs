@@ -9,6 +9,7 @@ mod logging;
 pub mod lyrics;
 pub mod platform;
 pub mod playback;
+pub mod plugins;
 pub mod settings;
 pub mod skins;
 
@@ -203,6 +204,13 @@ fn controller_db(app: &tauri::AppHandle) -> Arc<db::Db> {
     app.state::<AppState>().db.clone()
 }
 
+/// 子（プラグインを動かす別の処理）の入口（プラグインの仕様 3.2）。`main.rs` の頭で呼ぶ。
+/// 最初の引数がちょうど `--pl-plugin-host` のときだけ子として動き、終わったら終了コードを返す。それ以外は None
+/// （今までどおり `run()` へ進む）。子は `run()` を通らないので、Tauri・二重起動の防止・画面・DB・ログのファイルに触らない
+pub fn plugin_host_main() -> Option<i32> {
+    plugins::host_main::entry(std::env::args_os())
+}
+
 pub fn run() {
     let app = tauri::Builder::default()
         // 二重起動の防止：2つ目を起動したら1つ目を前に出す（最初に登録する）。
@@ -367,6 +375,25 @@ pub fn run() {
             commands::icons::icons_reset,
             commands::icons::icons_clear,
             commands::icons::icons_app_preview,
+            commands::plugins::plugins_get,
+            commands::plugins::plugin_catalog,
+            commands::plugins::plugin_add,
+            commands::plugins::plugin_remove,
+            commands::plugins::plugin_move,
+            commands::plugins::plugin_set_bypass,
+            commands::plugins::plugin_set_strong_reset,
+            commands::plugins::plugin_open_editor,
+            commands::plugins::plugin_reload,
+            commands::plugins::plugin_relocate,
+            commands::plugins::plugin_notice_seen,
+            commands::plugins::plugin_scan_start,
+            commands::plugins::plugin_scan_cancel,
+            commands::plugins::plugin_folder_add,
+            commands::plugins::plugin_folder_remove,
+            commands::plugins::plugin_preset_save,
+            commands::plugins::plugin_preset_load,
+            commands::plugins::plugin_preset_delete,
+            commands::plugins::plugin_notices,
         ])
         .build(tauri::generate_context!())
         .expect("error while building PL Player");
@@ -374,6 +401,8 @@ pub fn run() {
     app.run(|app, event| {
         if let RunEvent::Exit = event {
             if let Some(s) = app.try_state::<AppState>() {
+                // 4段目：プラグインの子を保存して止める（状態を書き終えるまで最大 5 秒。プラグインの仕様 3.2・5.3）
+                s.controller.plugins.shutdown(std::time::Duration::from_secs(5));
                 s.controller.save_all();
             }
             tracing::info!("exit");

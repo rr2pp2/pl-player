@@ -13,6 +13,7 @@ use crossbeam_channel::{unbounded, Receiver, Sender};
 use serde::Serialize;
 
 use super::output::{OpenFail, OutputBank, OutputStream, SLOTS};
+use super::plugin_link::PluginLink;
 use super::thread;
 use crate::error::AppError;
 
@@ -48,6 +49,14 @@ pub enum Command {
     Seek(u64),
     /// 出力先の枠3つを入れ替える（v3.8.0。3.7.0 の SetDevice の代わり）
     SetOutputs(OutputSpecs),
+    /// 出力の枠にプラグインとの受け渡しを付ける・外す（プラグインの仕様 8章）。付け替えたら、その出力は入り直す。
+    /// 4段目：司令塔（`playback::plugin_control`）が、子の用意ができたら付ける
+    SetPlugin { slot: usize, link: Option<PluginLink> },
+    /// 4段目（プラグインの仕様 3.12。A2）：枠のプラグインの用意を待つ（`Some(子の番号)`）・待たない（None）。
+    /// 待つ間は、その枠に番号の合う受け渡しが付き、レートが出力と合うまで門を開けない（鳴らさない）。再生を始めるときは
+    /// 今と同じく最大 600ms 待ち、間に合わなければほかの出力から始めて、用意ができてから途中参加する。
+    /// 番号の合う受け渡しの子が止まったら、待つのをやめる（素通り）
+    SetPluginWait { slot: usize, serial: Option<u64> },
     Shutdown,
     /// テストだけ：音声スレッドの中でわざと panic させる（v3.1.1。スレッドが止まらないことを確かめる）
     #[cfg(test)]
@@ -63,6 +72,8 @@ pub enum Internal {
     /// デバイスを開く役（別のスレッド）からの結果。
     /// `present` は、開けなかったときにそのデバイスが一覧にあったか（一覧にある＝開けません／無い＝切断中。13.5 の12）
     Opened { slot: usize, serial: u64, result: Result<Box<OutputStream>, OpenFail>, present: bool },
+    /// 起こし役から：プラグインの帰りが来た・先に書く量を見に行く時刻（プラグインの仕様 3.3。積まれるのは1通まで）
+    Wake,
 }
 
 /// 出力先の状態（仕様 6.4）
@@ -134,6 +145,8 @@ pub enum Event {
     /// 自前の時計と出力の時計がそろわないので、出力どうしのずれの直しを切った（13.1 の2）
     SyncUnavailable,
     DevicesChanged,
+    /// 4段目（プラグインの仕様 3.11）：枠 `slot` のデバイスをレート `rate` で開いた（開くたび）。司令塔が子のレートを合わせる
+    OutputOpened { slot: usize, rate: u32 },
 }
 
 pub struct AudioEngine {
@@ -164,6 +177,11 @@ impl AudioEngine {
 
     pub fn send(&self, c: Command) {
         let _ = self.cmd.send(c);
+    }
+
+    /// 4段目：音声スレッドへの指示の送り口（プラグインの司令塔が `SetPlugin`・`SetPluginWait` を送る）
+    pub fn command_sender(&self) -> Sender<Command> {
+        self.cmd.clone()
     }
 
     pub fn events(&self) -> Receiver<Event> {

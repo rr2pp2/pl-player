@@ -3,8 +3,7 @@
 //! Rust がウィンドウの知らせで控えておき、画面が知らせた落とした位置で取り出す）。枠は名前と状態で指す。
 //! ファイルを選ぶ画面（blocking）を出す間、どの鍵も持たない。
 
-use tauri::AppHandle;
-use tauri_plugin_dialog::DialogExt;
+use tauri::{AppHandle, Window};
 
 use crate::error::{AppResult, ErrorKind};
 use crate::skins::icons;
@@ -20,12 +19,10 @@ fn check_slot(name: &str, state: &str) -> AppResult<()> {
 
 /// 枠を押したとき：画像を選ばせて、その枠のアイコンにする（選ばなければ None）
 #[tauri::command]
-pub async fn icons_pick(app: AppHandle, name: String, state: String) -> AppResult<Option<SkinState>> {
+pub async fn icons_pick(app: AppHandle, window: Window, name: String, state: String) -> AppResult<Option<SkinState>> {
     check_slot(&name, &state)?;
     runtime::refuse_icons_in_safe_mode(&app)?;
-    let picked = app
-        .dialog()
-        .file()
+    let picked = super::file_dialog(&window)
         .set_title("アイコンの画像を選ぶ")
         .add_filter("画像（PNG・WebP・GIF）", &["png", "webp", "gif"])
         .blocking_pick_file();

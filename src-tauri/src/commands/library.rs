@@ -3,8 +3,7 @@
 use std::path::PathBuf;
 
 use serde::Serialize;
-use tauri::{AppHandle, Emitter, Manager, State};
-use tauri_plugin_dialog::DialogExt;
+use tauri::{AppHandle, Emitter, Manager, State, Window};
 
 use super::{ev, AppState};
 use crate::db::tracks::{self, Group, Track, TrackQuery};
@@ -152,10 +151,8 @@ pub async fn library_import(app: AppHandle, paths: Vec<String>) -> AppResult<()>
 
 /// ファイル選択・複数選択
 #[tauri::command]
-pub async fn library_pick_files(app: AppHandle) -> AppResult<bool> {
-    let picked = app
-        .dialog()
-        .file()
+pub async fn library_pick_files(app: AppHandle, window: Window) -> AppResult<bool> {
+    let picked = super::file_dialog(&window)
         .set_title("取り込む曲を選ぶ")
         .add_filter("音声ファイル", crate::library::scanner::AUDIO_EXTS)
         .blocking_pick_files();
@@ -167,10 +164,8 @@ pub async fn library_pick_files(app: AppHandle) -> AppResult<bool> {
 
 /// フォルダ追加（サブフォルダまで）
 #[tauri::command]
-pub async fn library_pick_folder(app: AppHandle) -> AppResult<bool> {
-    let picked = app
-        .dialog()
-        .file()
+pub async fn library_pick_folder(app: AppHandle, window: Window) -> AppResult<bool> {
+    let picked = super::file_dialog(&window)
         .set_title("取り込むフォルダを選ぶ")
         .blocking_pick_folder();
     let Some(folder) = picked.and_then(|f| f.into_path().ok()) else {

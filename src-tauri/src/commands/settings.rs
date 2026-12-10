@@ -2,8 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use tauri::{AppHandle, Emitter, State};
-use tauri_plugin_dialog::DialogExt;
+use tauri::{AppHandle, Emitter, State, Window};
 
 use super::{ev, AppState};
 use crate::error::{AppError, AppResult, ErrorKind};
@@ -162,10 +161,8 @@ pub async fn background_clear(app: AppHandle, state: State<'_, AppState>) -> App
 
 /// 設定の書き出し
 #[tauri::command]
-pub async fn settings_export(app: AppHandle, state: State<'_, AppState>) -> AppResult<Option<BackupReport>> {
-    let picked = app
-        .dialog()
-        .file()
+pub async fn settings_export(window: Window, state: State<'_, AppState>) -> AppResult<Option<BackupReport>> {
+    let picked = super::file_dialog(&window)
         .set_title("設定を書き出す")
         .set_file_name("pl-player-settings.zip")
         .add_filter("PL Player の設定", &["zip"])
@@ -191,10 +188,8 @@ pub async fn settings_export(app: AppHandle, state: State<'_, AppState>) -> AppR
 
 /// 設定の読み込み
 #[tauri::command]
-pub async fn settings_import(app: AppHandle, state: State<'_, AppState>) -> AppResult<Option<BackupReport>> {
-    let picked = app
-        .dialog()
-        .file()
+pub async fn settings_import(app: AppHandle, window: Window, state: State<'_, AppState>) -> AppResult<Option<BackupReport>> {
+    let picked = super::file_dialog(&window)
         .set_title("設定を読み込む")
         .add_filter("PL Player の設定", &["zip"])
         .blocking_pick_file();

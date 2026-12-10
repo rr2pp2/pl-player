@@ -81,6 +81,15 @@ export type ErrorCode =
   | "settings_zip_is_skin"
   // v3.15.1：スキンがもう 30 個入っているので、新しいスキンを取り込まなかった
   | "skin_limit"
+  // プラグイン（VST3。4段目。docs\プラグイン_仕様.md）
+  | "plugin_invalid"
+  | "plugin_limit"
+  | "plugin_host_stopped"
+  | "plugin_busy"
+  | "plugin_folder_limit"
+  | "plugin_scan_busy"
+  | "plugin_preset_exists"
+  | "plugin_preset_limit"
   | "other";
 
 /** v3.3.0：曲をごみ箱へ移した結果。移せなかった曲は、ファイルもライブラリもそのまま */
@@ -273,6 +282,94 @@ export interface OutputsView {
   muted: boolean;
   /** 枠3つ（空の枠は null） */
   slots: (OutputSlotView | null)[];
+}
+
+// ---------- プラグイン（VST3。4段目。docs\プラグイン_仕様.md 2章） ----------
+
+/** 並びの1つの状態（2.7）。stopped は子が止まっている・いない */
+export type PluginItemStatus = "active" | "too_late" | "not_found" | "not_x64" | "not_stereo" | "file" | "init" | "loading" | "stopped";
+
+export interface PluginItemView {
+  cid: string;
+  path: string;
+  name: string;
+  vendor: string;
+  version: string;
+  bypass: boolean;
+  strongReset: boolean;
+  status: PluginItemStatus;
+  /** そのプラグインの遅れ（動いていて 0 でないときだけ） */
+  latencyMs: number | null;
+  hasBypass: boolean;
+  /** 見つからないとき、同じプラグインが見つかった別の場所（押したときだけそこから読む） */
+  elsewhere: string | null;
+}
+
+export interface PluginAddError {
+  code: "too_late" | "not_found" | "not_x64" | "not_stereo" | "file" | "init" | "timeout" | "stopped" | "full" | "other" | "active";
+  name: string;
+  latencyMs: number | null;
+}
+
+export interface SlotPluginsView {
+  slot: number;
+  /** none（子がいない）・preparing（用意を待っている）・running・stopped（止まった） */
+  state: "none" | "preparing" | "running" | "stopped";
+  notResponding: boolean;
+  latencyMs: number | null;
+  items: PluginItemView[];
+  adding: boolean;
+  addError: PluginAddError | null;
+}
+
+export interface PluginScanProgress {
+  done: number;
+  total: number;
+  found: number;
+  failed: number;
+  /** たどったフォルダの数（`.vst3` を集めている間。total が 0 の間はこれを出す） */
+  walked: number;
+}
+
+export interface PluginPresetSummary {
+  name: string;
+  count: number;
+  savedAt: number;
+}
+
+/** pl://plugins と pluginsGet（変わるたびに全部） */
+export interface PluginsView {
+  slots: (SlotPluginsView | null)[];
+  noticeSeen: boolean;
+  defaultFolder: string;
+  folders: string[];
+  foldersMax: number;
+  chainMax: number;
+  presets: PluginPresetSummary[];
+  presetsMax: number;
+  catalogCount: number;
+  scannedAt: number;
+  failedCount: number;
+  /** 最後に探したとき、フォルダが多すぎて途中までしか探せなかった探す場所 */
+  scanLimited: string[];
+  scanning: PluginScanProgress | null;
+  /** 保存してあった並びかプリセットを読めなかった（消さずに残し、この起動の間は書き戻さない） */
+  saveBlocked: boolean;
+}
+
+export interface PluginCatalogEntry {
+  cid: string;
+  path: string;
+  name: string;
+  vendor: string;
+  version: string;
+  kind: string;
+}
+
+export interface PluginCatalog {
+  scannedAt: number;
+  entries: PluginCatalogEntry[];
+  failed: { path: string; reason: "not_x64" | "file" | "init" | "crashed" | "timeout" }[];
 }
 
 /**

@@ -4,7 +4,7 @@
 //!   数え方は今の再生回数と同じ「再生を始めたら1回」。数え方を2か所で別々に持たない
 //! - 時刻は `tracks.last_played_at` と同じ表し方（1970-01-01 UTC からのミリ秒。`db::now_ms`）
 //! - 曲をライブラリから外すと、記録も消える（表の `ON DELETE CASCADE`）
-//! - 古い記録は消さない（README の「変更点（v3.6.0）」。数えるときは索引で期間の分だけを読む）
+//! - 古い記録は消さない（docs\変更履歴.md の「v3.6.0」。数えるときは索引で期間の分だけを読む）
 
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;

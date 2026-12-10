@@ -1,7 +1,7 @@
 //! 曲の側の共有の輪（v3.8.0。仕様 13.1 の5）。
 //!
 //! デコードした曲を 2ch・曲のレートのまま溜め、出力ごとに「時計 − 遅らせ量」の位置から読む。
-//! 大きさは「遅らせ量の上限 1000ms ＋ 先読み 500ms ＋ 余裕」。位置は曲の頭からのフレーム番号（絶対）で指す。
+//! 大きさは「遅らせ量の上限 1000ms ＋ 先読み 1000ms ＋ 余裕」（先読みはプラグインの仕様 3.6 で 500 → 1000ms）。位置は曲の頭からのフレーム番号（絶対）で指す。
 //! 出力のコールバックは触らない（音声スレッドだけが書いて読む）。だから普通の VecDeque でよい。
 
 use std::collections::VecDeque;
@@ -140,12 +140,13 @@ mod tests {
         }).collect()
     }
 
-    /// 輪の大きさ：遅らせ量の上限 1000ms ＋ 先読み 500ms ＋ 余裕 500ms ＝ 2 秒ぶん
+    /// 輪の大きさ：遅らせ量の上限 1000ms ＋ 先読み 1000ms ＋ 余裕 500ms ＝ 2.5 秒ぶん（プラグインの仕様 3.6 で先読みを 0.5 → 1 秒）
     #[test]
     fn capacity_holds_a_second_of_delay_plus_lookahead() {
         assert_eq!(tuning::RING_DELAY_MS, 1000);
+        assert_eq!(tuning::RING_LOOKAHEAD_MS, 1000);
         let r = SongRing::new(48_000, 0);
-        assert_eq!(r.capacity_frames(), 96_000);
+        assert_eq!(r.capacity_frames(), 120_000);
         assert!(r.capacity_frames() as u32 >= 48_000 * (tuning::RING_DELAY_MS + tuning::RING_LOOKAHEAD_MS) / 1000);
     }
 

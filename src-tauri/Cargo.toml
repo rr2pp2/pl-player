@@ -1,6 +1,6 @@
 [package]
 name = "pl-player"
-version = "3.16.1"
+version = "3.17.0"
 description = "PL Player - local music player"
 license = "MIT"
 edition = "2021"
@@ -22,6 +22,17 @@ required-features = ["test-support"]
 # 同時再生を作る前の、作者の実機での計測（tests\sync_probe.rs。計測そのものは #[ignore]）
 [[test]]
 name = "sync_probe"
+required-features = ["test-support"]
+
+# プラグイン（VST3）の2段目：本物の子（--pl-plugin-host）を立てる結合テスト（どれも #[ignore]。デバイスは開かない・音は鳴らさない）
+[[test]]
+name = "plugin_host"
+required-features = ["test-support"]
+
+# プラグイン（VST3）の3段目：試験用のプラグイン（test-plugins\。テストが --offline で組む）を本物の子に読ませる結合テスト
+# （どれも #[ignore]。デバイスは開かない・音は鳴らさない。プラグインの画面とダイアログの窓は短く出る）
+[[test]]
+name = "plugin_vst3"
 required-features = ["test-support"]
 
 [build-dependencies]
@@ -52,6 +63,9 @@ miniz_oxide = "=0.8.9"
 tracing = "=0.1.44"
 
 [target.'cfg(windows)'.dependencies]
+# プラグイン（VST3）の3段目：子（--pl-plugin-host）が VST3 を読む。2026-12-03 に落として検査した版を名指しする（docs\依存の候補.md 5章。
+# 依存は com-scrape-types =0.1.1 だけ・build.rs なし・通信なし）。配る物に MIT/Apache の表記を入れる（docs\プラグイン_仕様.md 6章）
+vst3 = "=0.3.0"
 windows = { version = "=0.62.2", features = [
   "Foundation",
   "Media",
@@ -79,6 +93,20 @@ windows = { version = "=0.62.2", features = [
   "Win32_System_LibraryLoader",
   # 同時再生の計測（tests\sync_probe.rs）：QueryPerformanceCounter。cpal 0.18.2 がすでに有効にしている機能を明記する（新しいクレートは無い）
   "Win32_System_Performance",
+  # プラグイン（VST3）の2段目（docs\プラグイン_仕様.md 3.2・3.3・3.13）：名前の無い共有メモリ（Memory）・合図と子の処理・MMCSS・
+  # 省電力・待てるタイマー（Threading）・制御のパイプ（Pipes・IO）・子を立てる（Security）・ジョブ（JobObjects）・
+  # 子のエラーの窓を出さない（Diagnostics_Debug）・子の OleInitialize（Ole）。どれも windows クレートの機能で、新しいクレートは無い
+  "Win32_Security",
+  "Win32_System_Memory",
+  "Win32_System_Threading",
+  "Win32_System_Pipes",
+  "Win32_System_IO",
+  "Win32_System_JobObjects",
+  "Win32_System_Diagnostics_Debug",
+  "Win32_System_Ole",
+  # プラグイン（VST3）の3段目（docs\プラグイン_仕様.md 2.6）：プラグインの画面の窓に、窓の DPI の倍率を渡す（GetDpiForWindow）。
+  # windows クレートの機能で、新しいクレートは無い
+  "Win32_UI_HiDpi",
 ] }
 
 [profile.release]

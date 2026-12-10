@@ -18,12 +18,38 @@ pub mod tuning {
     pub const MAX_RATIO_REL: f64 = 1.001;
     /// 遅らせ量の上限（ms。仕様 2.3）
     pub const DELAY_MAX_MS: u32 = 1000;
-    /// 曲の側の輪：遅らせ量の上限＋先読み＋余裕（13.1 の5）
+    /// 曲の側の輪：遅らせ量の上限＋先読み＋余裕（13.1 の5）。
+    /// 先読みは 0.5 → 1 秒（プラグインの仕様 3.6：L 0.5 秒＋先に書く量 を、遅らせ量 1000ms の出力があっても読めるように）
     pub const RING_DELAY_MS: u32 = DELAY_MAX_MS;
-    pub const RING_LOOKAHEAD_MS: u32 = 500;
+    pub const RING_LOOKAHEAD_MS: u32 = 1000;
     pub const RING_MARGIN_MS: u32 = 500;
+    /// プラグインのある出力だけの、先に書く量の上限（ms。プラグインの仕様 3.5。暫定。30・50・100 を 9章の1で比べて決める）。
+    /// 試し用のビルドだけ環境変数で変える形は、まだ入れていない（今の作りに「試し用のビルドだけ」の判定が無いため）
+    pub const PLUGIN_AHEAD_MS: u64 = 50;
+    /// プラグインへ送る1ブロックの上限（ms。出力のレートで。プラグインの仕様 3.3。暫定）
+    pub const PLUGIN_BLOCK_MS: u32 = 10;
+    /// 起こし役の高分解能のタイマーの周期（ms。プラグインの仕様 3.3。案。9章の1で、トレイと省電力でも保てるかを測る）
+    pub const PLUGIN_WAKE_MS: u32 = 2;
+    /// 9章の1 の数え（音の穴・帰りのブロックの異常・起こし役と音声スレッドの間隔）をログへ出す間隔（ms。開発台帳の B25）。
+    /// その間にプラグインを通して鳴らしていた出力があったときだけ出す
+    pub const PLUGIN_WATCH_MS: u64 = 60_000;
     /// 開いてからこの間のコールバックは当てはめに使わない（13.1 の3）
     pub const SKIP_AFTER_OPEN_MS: u64 = 200;
+    /// 知らせ（cpal の playback）の「鳴る時刻」の跳び（開発台帳の B15。2026-12-07。暫定）：
+    /// 位置の当てはめの直線から、これ（か揺れの4倍の大きいほう）を超えて外れた記録が、続けて `TIMING_JUMP_CONFIRM` 回、
+    /// 互いに `TIMING_JUMP_AGREE_MS` の中でそろい、そのあとも同じ側へ外れたまま `TIMING_JUMP_HOLD_MS` 続いたら、時刻の線が跳んだとみなし、
+    /// それまでの点を跳んだ分だけずらしてから足す。
+    /// ずらさないと、3 秒と 30 秒の直線の当てはめが跳びを「速さ」として取り込み、位置が跳びの 1.3 倍ほどまで行き過ぎて入り直し、
+    /// 速さの項が 30 秒ほど偏って、ずれの直しが 10ms を超えてさまよう（`thread.rs` の B15 のテスト）。
+    /// `TIMING_JUMP_HOLD_MS` を待つのは、知らせだけが数回外れてすぐ戻る短い高原（負荷など）を跳びとして追わないため
+    /// （3 回でずらすと、+5ms が 3 回で戻る高原でも見積もりが 5ms 外れ、20ms を超える高原なら入り直した。検査 B-1。2026-12-07）。
+    /// それより短い高原は、今までどおり最小二乗がならす
+    pub const TIMING_JUMP_MS: f64 = 3.0;
+    pub const TIMING_JUMP_CONFIRM: usize = 3;
+    pub const TIMING_JUMP_AGREE_MS: f64 = 1.0;
+    pub const TIMING_JUMP_HOLD_MS: u64 = 100;
+    /// 位置の当てはめにこれだけ点がたまってから跳びを見る（それまでは直線が定まらない）
+    pub const TIMING_JUMP_MIN_POINTS: usize = 10;
     /// 開始時刻の門：今からこれだけ先に開く（13.1 の6）
     pub const GATE_LEAD_MS: u64 = 80;
     /// 門を開いたあと音を上げる長さ（13.1 の6）
@@ -211,6 +237,12 @@ impl FitWindow {
     pub fn clear(&mut self) {
         self.pts.clear();
     }
+    /// 全部の点の y を `dy` だけずらす（時刻の線が跳んだとき。傾きは変わらない）
+    pub fn shift_y(&mut self, dy: f64) {
+        for p in self.pts.iter_mut() {
+            p.1 += dy;
+        }
+    }
     pub fn fit(&self) -> Option<Line> {
         fit_line(self.pts.iter().map(|&(x, y, _)| (x, y)))
     }
@@ -239,6 +271,13 @@ pub struct StreamTiming {
     last_speed_point: Option<u64>,
     /// 頭打ちの回数（記録のため）
     pub stalls: u64,
+    /// 跳びかもしれないので、まだ当てはめに入れていない記録（x, y, 記録した時刻, 直線からの外れ ns）
+    pending: Vec<(f64, f64, u64, f64)>,
+    /// 時刻の線の跳びとして扱った回数と、最後の跳び（ms。＋は遅い側へ）
+    pub jumps: u64,
+    pub last_jump_ms: Option<f64>,
+    /// まだログに出していない跳び（ms）
+    unlogged_jump: Option<f64>,
 }
 
 impl StreamTiming {
@@ -253,7 +292,16 @@ impl StreamTiming {
             speed: FitWindow::new(tuning::SPEED_WINDOW_MS),
             last_speed_point: None,
             stalls: 0,
+            pending: Vec::new(),
+            jumps: 0,
+            last_jump_ms: None,
+            unlogged_jump: None,
         }
+    }
+
+    /// 跳びとして扱ったが、まだログに出していないもの（ms）を取り出す
+    pub fn take_jump(&mut self) -> Option<f64> {
+        self.unlogged_jump.take()
     }
 
     /// コールバック1回ぶんの記録を足す
@@ -274,14 +322,76 @@ impl StreamTiming {
             return;
         }
         let y = playback_ns as f64 - self.origin_ns as f64;
-        self.fit.push(frames_before as f64, y, callback_ns);
-        let due = self
-            .last_speed_point
-            .map_or(true, |t| callback_ns.saturating_sub(t) >= ms_to_ns(tuning::SPEED_POINT_EVERY_MS));
-        if due {
-            self.speed.push(frames_before as f64, y, callback_ns);
-            self.last_speed_point = Some(callback_ns);
+        if self.hold_as_jump(frames_before as f64, y, callback_ns) {
+            return;
         }
+        self.push_point(frames_before as f64, y, callback_ns);
+    }
+
+    fn push_point(&mut self, x: f64, y: f64, t_ns: u64) {
+        self.fit.push(x, y, t_ns);
+        let due = self.last_speed_point.map_or(true, |t| t_ns.saturating_sub(t) >= ms_to_ns(tuning::SPEED_POINT_EVERY_MS));
+        if due {
+            self.speed.push(x, y, t_ns);
+            self.last_speed_point = Some(t_ns);
+        }
+    }
+
+    /// 預かっていた記録を、そのまま当てはめに入れる
+    fn release_pending(&mut self) {
+        for (x, y, t, _) in std::mem::take(&mut self.pending) {
+            self.push_point(x, y, t);
+        }
+    }
+
+    /// 時刻の線の跳び（`tuning::TIMING_JUMP_MS` の説明）。直線から大きく外れた記録は預かり、はじめの `TIMING_JUMP_CONFIRM` 回が
+    /// そろい、そのあとも同じ側へ外れたまま `TIMING_JUMP_HOLD_MS` 続いたら、それまでの点を跳んだ分（預かった外れの中央値）だけずらしてから入れる。
+    /// 外れが続かない（短い高原・1回だけの外れ）・そろわない・反対側へ外れたなら、預かった記録をそのまま入れる（今までと同じ。最小二乗がならす）。
+    /// 預かったら true（この記録はまだ入れない）
+    fn hold_as_jump(&mut self, x: f64, y: f64, t_ns: u64) -> bool {
+        if self.fit.len() < tuning::TIMING_JUMP_MIN_POINTS {
+            self.release_pending();
+            return false;
+        }
+        let Some(line) = self.fit.fit() else {
+            self.release_pending();
+            return false;
+        };
+        let r = y - line.at(x);
+        let small = r.abs() <= tuning::TIMING_JUMP_MS * NS_PER_MS
+            || r.abs() <= 4.0 * self.fit.jitter_ms().unwrap_or(0.0) * NS_PER_MS;
+        if small {
+            self.release_pending();
+            return false;
+        }
+        // 反対側への外れは同じ跳びではない。預かっていた分は入れ、この記録から預かり直す
+        if self.pending.first().is_some_and(|p| p.3.signum() != r.signum()) {
+            self.release_pending();
+        }
+        self.pending.push((x, y, t_ns, r));
+        let n = tuning::TIMING_JUMP_CONFIRM;
+        if self.pending.len() < n {
+            return true;
+        }
+        let head = &self.pending[..n];
+        let head_mean = head.iter().map(|p| p.3).sum::<f64>() / n as f64;
+        if !head.iter().all(|p| (p.3 - head_mean).abs() <= tuning::TIMING_JUMP_AGREE_MS * NS_PER_MS) {
+            self.release_pending();
+            return true;
+        }
+        if t_ns.saturating_sub(self.pending[0].2) < ms_to_ns(tuning::TIMING_JUMP_HOLD_MS) {
+            return true;
+        }
+        let mut rs: Vec<f64> = self.pending.iter().map(|p| p.3).collect();
+        rs.sort_by(f64::total_cmp);
+        let jump = rs[rs.len() / 2];
+        self.fit.shift_y(jump);
+        self.speed.shift_y(jump);
+        self.jumps += 1;
+        self.last_jump_ms = Some(jump / NS_PER_MS);
+        self.unlogged_jump = Some(jump / NS_PER_MS);
+        self.release_pending();
+        true
     }
 
     /// 門を開けるだけの記録があるか（開いて約200ms＋数回）
@@ -339,6 +449,15 @@ impl StreamTiming {
         pick(self.fit.fit()).unwrap_or(nominal)
     }
 
+    /// いちばん新しい記録の「鳴る時刻」が、長い当てはめ（約30秒）の直線からどれだけ外れているか（ms。＋は直線より遅い）。
+    /// 知らせ（cpal の `playback`）が跳んだのに、跳びとして扱えなかった（`hold_as_jump` の条件にそろわなかった）とき、
+    /// その分がここに出る（長い当てはめは数秒では動かないため）。入り直しのログに出す（開発台帳の B15 の診断）
+    pub fn drift_ms(&self) -> Option<f64> {
+        let line = self.speed.fit()?;
+        let &(x, y, _) = self.fit.pts.back()?;
+        Some((y - line.at(x)) / NS_PER_MS)
+    }
+
     /// 時刻の飛び（スリープ明けなど）のあとに、当てはめをやり直す
     pub fn reset(&mut self) {
         self.first_cb = None;
@@ -346,6 +465,7 @@ impl StreamTiming {
         self.fit.clear();
         self.speed.clear();
         self.last_speed_point = None;
+        self.pending.clear();
     }
 }
 
@@ -584,6 +704,87 @@ mod tests {
         feed(&mut t, 0, 0.0, 300, |i| if i % 2 == 0 { 500_000 } else { -500_000 });
         let j = t.jitter_ms().unwrap();
         assert!((j - 0.5).abs() < 0.05, "jitter {j}");
+    }
+
+    /// 知らせの跳び（開発台帳の B15）：同じだけ外れた記録が `TIMING_JUMP_HOLD_MS` 続いたら、それまでの点を跳んだ分ずらして入れる。
+    /// 跳んだと決めたあとは新しい線で答え、速さ（30 秒の当てはめの傾き）は変わらない。遅い側（＋8ms）も早い側（−13ms。
+    /// 頭打ちで1回は捨てる）も同じ。前は、跳んだあとの 3 秒は線が行き過ぎ、30 秒は傾きが偏っていた
+    #[test]
+    fn a_consistent_timing_jump_shifts_the_fit_instead_of_bending_it() {
+        for jump_ms in [8.0, -13.0] {
+            let mut t = StreamTiming::new(RATE);
+            feed(&mut t, 1_000_000_000, 0.0, 1000, |_| 0);
+            let ns_before = t.ns_per_frame();
+            let jump = (jump_ms * 1e6) as i64;
+            // 続きのコールバック（フレーム 1000×480 から。10ms おき）を、跳んだ時刻で
+            for i in 1000..1015u64 {
+                let pb = (1_000_000_000.0 + (i * 480) as f64 * 1e9 / RATE as f64) as i64 + jump;
+                t.add(i * 480, pb as u64, pb as u64);
+            }
+            assert_eq!(t.jumps, 1, "{jump_ms}");
+            assert!((t.last_jump_ms.unwrap() - jump_ms).abs() < 0.01, "{jump_ms}: {:?}", t.last_jump_ms);
+            assert!(t.take_jump().is_some() && t.take_jump().is_none());
+            // フレーム 1015×480 は、跳んだ線の上で鳴る
+            let k = 1015.0 * 480.0;
+            let want = 1_000_000_000.0 + k * 1e9 / RATE as f64 + jump_ms * 1e6;
+            assert!((t.time_of_frame(k).unwrap() - want).abs() < 1_000.0, "{jump_ms}: {} ns off", t.time_of_frame(k).unwrap() - want);
+            assert!((t.ns_per_frame() / ns_before - 1.0).abs() < 1e-6, "{jump_ms}: the speed was bent");
+            assert!(t.drift_ms().unwrap().abs() < 0.01, "{jump_ms}");
+        }
+    }
+
+    /// 1回だけの外れ（揺れ）・そろわない外れは跳びとして扱わない（今までどおり当てはめに入れる）。
+    /// 揺れの大きい出力では、揺れの4倍までは外れとみなさない
+    #[test]
+    fn spikes_and_scattered_outliers_are_not_jumps() {
+        // 1回だけ 6ms。そのあと 6ms・-6ms・6ms（同じ向きにそろわない）
+        let mut t = StreamTiming::new(RATE);
+        feed(&mut t, 0, 0.0, 600, |i| match i {
+            250 => 6_000_000,
+            400 => 6_000_000,
+            401 => -6_000_000,
+            402 => 6_000_000,
+            _ => 0,
+        });
+        assert_eq!(t.jumps, 0);
+        // 3ms・7ms・5ms（同じ向きだが 1ms の中にそろわない）
+        let mut t = StreamTiming::new(RATE);
+        feed(&mut t, 0, 0.0, 600, |i| match i {
+            400 => 3_500_000,
+            401 => 7_000_000,
+            402 => 5_000_000,
+            _ => 0,
+        });
+        assert_eq!(t.jumps, 0);
+        // 揺れ ±1.5ms の出力：4ms の外れが3回続いても、揺れの4倍（6ms）の中なので跳びではない
+        let mut t = StreamTiming::new(RATE);
+        feed(&mut t, 0, 0.0, 600, |i| if (400..403).contains(&i) { 4_000_000 } else if i % 2 == 0 { 1_500_000 } else { -1_500_000 });
+        assert_eq!(t.jumps, 0);
+        assert!(t.fit.len() > 250, "the outliers must still be fitted");
+    }
+
+    /// 知らせだけが同じだけ外れてすぐ戻る短い高原（検査 B-1）は跳びではない：`TIMING_JUMP_HOLD_MS`（100ms）より短ければ、
+    /// そろっていてもずらさず、今までどおり最小二乗がならす（戻った直後の線の外れは高原の 2 割まで。+5ms が 8 回で約 0.5ms）。
+    /// 3 回でずらしていたときは、+5ms が 3 回で戻る高原で線を 5ms ずらし、戻ってからさらに 3 回、5ms 外れたままだった
+    /// （戻った直後の外れが高原と同じ大きさ。25ms の高原なら入り直しの 20ms を超える）
+    #[test]
+    fn a_short_plateau_of_timing_reports_is_not_a_jump() {
+        for (ms, n) in [(5.0f64, 3u64), (5.0, 5), (5.0, 8), (3.5, 8), (-5.0, 8), (25.0, 5)] {
+            let mut t = StreamTiming::new(RATE);
+            let bump = (ms * 1e6) as i64;
+            // 戻った1回目まで入れて、すぐ次のフレームを見る（ならした外れがいちばん残っているところ）
+            feed(&mut t, 1_000_000_000, 0.0, 601 + n, |i| if (600..600 + n).contains(&i) { bump } else { 0 });
+            assert_eq!(t.jumps, 0, "{ms} ms x{n}");
+            let k = (601 + n) as f64 * 480.0;
+            let want = 1_000_000_000.0 + k * 1e9 / RATE as f64;
+            let off = (t.time_of_frame(k).unwrap() - want) / 1e6;
+            assert!(off.abs() < 0.2 * ms.abs(), "{ms} ms x{n}: {off:+.2} ms off");
+        }
+        // 長く続けば（150ms）跳びとして扱い、戻ったらもう一度（逆向きに）扱う
+        let mut t = StreamTiming::new(RATE);
+        feed(&mut t, 1_000_000_000, 0.0, 1000, |i| if (600..615).contains(&i) { 5_000_000 } else { 0 });
+        assert_eq!(t.jumps, 2);
+        assert!((t.last_jump_ms.unwrap() + 5.0).abs() < 0.01, "{:?}", t.last_jump_ms);
     }
 
     /// 時計：止めている間・開始時刻より前は動かず、走らせると名目の速さで進む。止めると位置が残る。

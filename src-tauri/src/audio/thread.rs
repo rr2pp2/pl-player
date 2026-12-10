@@ -8,6 +8,24 @@
 //! - オンの出力が全部鳴らせなくなったら一時停止（戻っても自動では再生しない）
 //! - デバイスを開くのは別のスレッド（`pl-audio-open`）。開くのに時間がかかる機器（Bluetooth など）でも、
 //!   ほかの出力への書き込みを止めない。開けたストリームは知らせの通り道で受け取る
+//!
+//! プラグイン（VST3）の1段目（プラグインの仕様 3.6・3.7）：
+//! - `halt` と `Lane::flush` に「切るか」を渡す。切る：`Load`・シーク・遅らせ量の変更・`rewarm`・Lane の作り直し。
+//!   切らない：一時停止→再開・`Stop`・曲の終わり・同期の入り直し（`Control::Reenter`）。印は OR で足す
+//! - `Command::SetPlugin` で枠に受け渡しを付ける・外す（入り直す）。Lane が無い間は枠が預かり、開けた Lane に付ける
+//! - `check_end`：時計の終わりの判定は今のまま（L を足さない）。待たない。そのとき Running でプラグインを通している出力が
+//!   押し出し済みでなければ、ログに1行だけ出す（待っても、鳴る時刻を過ぎて返った音はコールバックが読み捨てるので取り戻せない）
+//!
+//! 2段目（プラグインの仕様 3.3・3.9）：
+//! - 起こし役（`waker.rs`）：プラグインを通している出力があるあいだだけ動かす。「起きて」（`Internal::Wake`）で
+//!   待ちの時間を待たずに起き、受け取ったら印を下ろす（積まれるのは1通まで）。待ちの時間そのものは今のまま
+//! - 子が止まった（受け渡しの `alive` が false）出力は、受け渡しを外して素通りで入り直す（途切れ約 0.1 秒）。
+//!   枠が預かっている受け渡しも捨てる
+//!
+//! 9章の1 の数え（プラグインの仕様。開発台帳の B25。`watch.rs`）：`tick` ごとに起きた間隔を数え、`tuning::PLUGIN_WATCH_MS`（1分）ごとに
+//! コールバックの音の穴（枠ごとの原子変数）・帰りのブロックの異常（Lane）・起こし役の数えを読んで 0 に戻す。その間にプラグインを
+//! 通して鳴らしていた出力があれば、ログに1行（`plugin watch ...`）出す。鳴っていた出力を入り直させるたびに、理由を数える
+//! （`Slot::note_reentry`。検査1回目の指摘1）
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -21,7 +39,10 @@ use super::devices;
 use super::engine::{Command, Event, Internal, OutputSpec, OutputSpecs, OutputStatus, UnavailableReason};
 use super::lane::{Control, Lane, Phase};
 use super::output::{OpenFail, OutputBank, OutputStream, SLOTS};
+use super::plugin_link::{PluginLink, WakeSource};
 use super::resample::{Converter, STRETCH_CHUNK};
+use super::waker::Waker;
+use super::watch::{self, Hist, OutputWatch, Reentries, ReturnTally, Why};
 use super::song_ring::{SongRing, RING_CHANNELS};
 use super::sync::{
     delay_frames, ms_to_ns, pick_reference, plan_gate, qpc_now_ns, retry_delay_ms, track_ended, tuning, Clock,
@@ -49,6 +70,7 @@ pub(super) fn spawn(
         .name("pl-audio".into())
         .spawn(move || {
             let mut t = AudioThread::new(ev_tx, bank, open_tx, opener);
+            t.waker = Some(Waker::new(int_tx, tuning::PLUGIN_WAKE_MS));
             t.set_outputs(outputs);
             t.run(cmd_rx, int_rx);
         })
@@ -181,6 +203,16 @@ struct Slot {
     /// 開き始めてから上限を過ぎた：「開けません」と出し、鳴らせる見込みとしては数えない。
     /// 頼みは取り消さず、結果が届けば（その枠がまだ同じデバイスを欲しがっていれば）採る＝遅い機器でもいずれつながる
     open_overdue: bool,
+    /// Lane が無い間に預かっている、プラグインとの受け渡し（開けた Lane に付ける。プラグインの仕様 8章）
+    plugin: Option<PluginLink>,
+    /// 4段目（3.12）：プラグインの用意を待っている子の番号（`Command::SetPluginWait`）
+    plugin_wait: Option<u64>,
+    /// 9章の1 の数え（B25）：この1分に閉じた Lane の帰りのブロックの異常・この1分にプラグインを通して鳴らしていた・出力のレート
+    watch_returns: ReturnTally,
+    watch_plugin: bool,
+    watch_rate: u32,
+    /// 9章の1 の数え：この1分に、鳴っていた（門を開いていた）この枠を入り直させた回数（理由別）
+    watch_reentries: Reentries,
 }
 
 impl Slot {
@@ -189,6 +221,13 @@ impl Slot {
     }
     fn delay_ms(&self) -> u32 {
         self.spec.as_ref().map(|s| s.delay_ms).unwrap_or(0)
+    }
+    /// 9章の1 の数え（検査1回目の指摘1）：鳴っている（門を開いた）Lane を入り直させる・閉じる直前に呼び、理由を数える。
+    /// 入り直しの間は門が無いので、無音でもコールバックの穴には出ない。門の無い Lane（入り直し中・一時停止中）は数えない
+    fn note_reentry(&mut self, why: Why) {
+        if self.lane.as_ref().is_some_and(|l| l.phase == Phase::Running) {
+            self.watch_reentries.note(why);
+        }
     }
 }
 
@@ -218,6 +257,12 @@ struct AudioThread {
     last_pos_emit: Instant,
     /// 部品が panic したことを最後に知らせた token と時刻（v3.1.1。同じ token で続けて起きるときは知らせを間引く）
     last_panic_notice: Option<(Option<u64>, Instant)>,
+    /// 起こし役（プラグインの仕様 3.3。テストでは None）
+    waker: Option<Waker>,
+    /// 9章の1 の数え（B25）：今の1分を数え始めた時刻（QPC ns。0 はまだ）・前の `tick` の時刻・`tick` の間隔
+    watch_since_ns: u64,
+    watch_last_tick_ns: u64,
+    woke: Hist,
 }
 
 impl AudioThread {
@@ -245,6 +290,10 @@ impl AudioThread {
             devices_dirty_at: None,
             last_pos_emit: Instant::now(),
             last_panic_notice: None,
+            waker: None,
+            watch_since_ns: 0,
+            watch_last_tick_ns: 0,
+            woke: Hist::new(),
         }
     }
 
@@ -290,7 +339,8 @@ impl AudioThread {
             return;
         }
         self.track = None;
-        self.halt();
+        // 曲を手放す。響きは次の Load で切る
+        self.halt(false, Why::Error);
         // 曲と関係ない箇所で毎回 panic しても、知らせ（とログ）は PANIC_NOTICE_INTERVAL に1回まで。
         // v3.1.1：間引くのは「前と同じ token（token なし同士を含む）」のときだけ。
         // 別の曲（token が違う）の panic は、間隔の中でも必ず知らせる（司令塔がその曲の結果を待ち続けないように）
@@ -343,15 +393,18 @@ impl AudioThread {
         self.last_pos_emit = Instant::now();
     }
 
-    /// 鳴らすのをやめる（一時停止・曲を手放す・エラー）。時計は止め、出力の輪は空にする
-    fn halt(&mut self) {
+    /// 鳴らすのをやめる（一時停止・曲を手放す・エラー）。時計は止め、出力の輪は空にする。
+    /// `cut`：次に門を開けたとき、プラグインの響きを切るか（プラグインの仕様 3.7。切るのは曲を開くときだけ）
+    /// `why`：入り直しの理由（9章の1 の数え）
+    fn halt(&mut self, cut: bool, why: Why) {
         self.playing = false;
         self.start_pending = None;
         self.bank.paused.store(true, Ordering::Relaxed);
         self.clock.stop(qpc_now_ns());
         for s in self.slots.iter_mut() {
+            s.note_reentry(why);
             if let Some(l) = s.lane.as_mut() {
-                l.flush();
+                l.flush(cut);
             }
         }
     }
@@ -360,7 +413,8 @@ impl AudioThread {
         if p {
             self.start_playing();
         } else {
-            self.halt();
+            // 一時停止：切らない（再開の頭で、止める前に処理していた音が少し重なる。3.7）
+            self.halt(false, Why::Pause);
             self.emit(Event::Playing(false));
         }
     }
@@ -372,7 +426,7 @@ impl AudioThread {
         }
         self.ensure_lanes();
         if self.none_can_sound() {
-            self.halt();
+            self.halt(false, Why::Device);
             self.emit(Event::Playing(false));
             self.emit(Event::OutputsAllLost);
             return;
@@ -399,7 +453,7 @@ impl AudioThread {
 
     fn check_all_lost(&mut self) {
         if (self.playing || self.start_pending.is_some()) && self.none_can_sound() {
-            self.halt();
+            self.halt(false, Why::Device);
             self.emit(Event::Playing(false));
             self.emit(Event::OutputsAllLost);
             self.emit_position(true);
@@ -419,7 +473,8 @@ impl AudioThread {
                 self.emit_position(true);
             }
             Command::Stop => {
-                self.halt();
+                // 止める：切らない（次の Load で切る）
+                self.halt(false, Why::Track);
                 self.emit(Event::Playing(false));
                 self.track = None;
             }
@@ -428,6 +483,8 @@ impl AudioThread {
                 self.set_outputs(o);
                 self.check_all_lost();
             }
+            Command::SetPlugin { slot, link } => self.set_plugin(slot, link),
+            Command::SetPluginWait { slot, serial } => self.set_plugin_wait(slot, serial),
             Command::Shutdown => {}
             #[cfg(test)]
             Command::TestPanic => panic!("test panic in the audio thread"),
@@ -447,6 +504,7 @@ impl AudioThread {
                     | cpal::ErrorKind::DeviceChanged => {
                         tracing::info!("output {slot}: stream stopped ({kind:?}): {msg}");
                         // その枠だけ手放し、すぐ開き直してみる（既定のデバイスが替わった・形式が変わった・抜けた）
+                        self.slots[slot].note_reentry(Why::Device);
                         self.close_lane(slot);
                         self.slots[slot].retry = None;
                         self.slots[slot].waiting_notice = false;
@@ -466,6 +524,12 @@ impl AudioThread {
                 self.emit(Event::DevicesChanged);
             }
             Internal::Opened { slot, serial, result, present } => self.finish_open(slot, serial, result, present),
+            // 起こし役から：印を下ろす（このあとの tick で全部の出力の帰りと送りを見る）
+            Internal::Wake => {
+                if let Some(w) = self.waker.as_ref() {
+                    w.ack();
+                }
+            }
         }
     }
 
@@ -519,9 +583,88 @@ impl AudioThread {
         }
     }
 
+    /// 枠にプラグインとの受け渡しを付ける・外す。Lane があれば付け替えて入り直す（次の門で切る）。無ければ預かる
+    fn set_plugin(&mut self, i: usize, link: Option<PluginLink>) {
+        let Some(s) = self.slots.get_mut(i) else { return };
+        s.note_reentry(Why::Plugin);
+        match s.lane.as_mut() {
+            Some(l) => l.set_link(link),
+            None => s.plugin = link,
+        }
+    }
+
+    /// 4段目（3.12）：プラグインの用意を待つ・待たない。待ち始めたとき、その枠がもう鳴っていれば（素通りで鳴っている・
+    /// 前のレートの受け渡しのまま）止めて、用意ができるまで門を開けない（効いていない音を出さない。A2）
+    fn set_plugin_wait(&mut self, i: usize, serial: Option<u64>) {
+        let Some(s) = self.slots.get_mut(i) else { return };
+        if s.plugin_wait == serial {
+            return;
+        }
+        s.plugin_wait = serial;
+        if self.preparing(i) {
+            self.slots[i].note_reentry(Why::Plugin);
+            if let Some(l) = self.slots[i].lane.as_mut() {
+                if l.phase != Phase::Idle {
+                    l.flush(true);
+                }
+            }
+        }
+    }
+
+    /// 4段目（3.12）：その枠はプラグインの用意を待っている（待つ番号があり、生きた受け渡しがレートの合う形で付いていない）
+    fn preparing(&self, i: usize) -> bool {
+        let s = &self.slots[i];
+        s.plugin_wait.is_some() && !s.lane.as_ref().is_some_and(|l| l.plugin_on() && !l.link_dead())
+    }
+
+    /// 子が止まった受け渡しを外す。Lane に付いていれば素通りで入り直す（途切れ約 0.1 秒。再生は続ける。3.9）。
+    /// 4段目：その子の用意を待っていたなら、待つのもやめる（素通りで鳴らす。3.12）
+    fn drop_dead_links(&mut self) {
+        for i in 0..SLOTS {
+            let s = &mut self.slots[i];
+            let mut dead_serial = None;
+            if s.lane.as_ref().is_some_and(|l| l.link_dead()) {
+                s.note_reentry(Why::HostStopped);
+            }
+            if let Some(l) = s.lane.as_mut() {
+                if l.link_dead() {
+                    tracing::warn!("output {i}: the plugin host stopped; playing without plugins");
+                    dead_serial = l.link().map(|k| k.serial);
+                    l.set_link(None);
+                }
+            }
+            if s.plugin.as_ref().is_some_and(|p| !p.port.alive()) {
+                dead_serial = s.plugin.as_ref().map(|k| k.serial);
+                s.plugin = None;
+            }
+            if dead_serial.is_some() && dead_serial == s.plugin_wait {
+                s.plugin_wait = None;
+            }
+        }
+    }
+
+    /// 起こし役が待つ帰りの合図を、プラグインを通している出力のものにそろえる（無ければ起こし役は止まる）
+    fn refresh_waker(&mut self) {
+        let Some(w) = self.waker.as_mut() else { return };
+        let mut hs = [WakeSource::default(); SLOTS];
+        let mut n = 0;
+        for s in &self.slots {
+            if let Some(h) = s.lane.as_ref().filter(|l| l.plugin_on()).and_then(|l| l.link()).and_then(|k| k.port.wake_handle()) {
+                hs[n] = h;
+                n += 1;
+            }
+        }
+        w.set_sources(&hs[..n]);
+    }
+
     fn close_lane(&mut self, i: usize) {
-        if let Some(l) = self.slots[i].lane.take() {
+        if let Some(mut l) = self.slots[i].lane.take() {
             l.stream.pause_stream();
+            // 9章の1 の数えは、その1分のログまで枠が持つ
+            let r = l.take_returns();
+            self.slots[i].watch_returns.add(r);
+            // 受け渡しは枠が預かり、次に開けた Lane に付ける
+            self.slots[i].plugin = l.take_link();
         }
         // 開いている途中なら、その結果は受け取らない（届いたら捨てる＝デバイスを手放す）。
         // まだ開き始めていない頼みは、開く役が開かずに捨てる
@@ -687,7 +830,12 @@ impl AudioThread {
                 s.delay_apply_at = None;
                 let returned = std::mem::take(&mut s.lost);
                 let name = stream.name.clone();
-                s.lane = Some(Lane::new(*stream));
+                // 作り直した Lane は最初の門で響きを切る（3.7）。預かっていた受け渡しを付ける
+                let link = s.plugin.take();
+                let rate = stream.rate;
+                s.lane = Some(Lane::new(*stream, link));
+                // 4段目（3.11）：開いたレートを司令塔へ（子のレートと違えば、司令塔が設定し直して付け直す）
+                self.emit(Event::OutputOpened { slot: i, rate });
                 if returned {
                     self.emit(Event::OutputReturned { slot: i, name });
                 }
@@ -770,7 +918,8 @@ impl AudioThread {
     // ---------------- 曲 ----------------
 
     fn load(&mut self, path: PathBuf, start_ms: u64, play: bool, token: u64) {
-        self.halt();
+        // 曲が変わる（同じ曲を開き直すのも）：切る（3.7）
+        self.halt(true, Why::Track);
         self.emit(Event::Playing(false));
         self.track = None;
         let opened = Decoder::open(&path);
@@ -831,9 +980,11 @@ impl AudioThread {
                     c.reset();
                 }
                 self.clock.set_stopped(frame as f64);
+                // シーク：切る（一時停止中なら、再開で切る。3.7）
                 for s in self.slots.iter_mut() {
+                    s.note_reentry(Why::Seek);
                     if let Some(l) = s.lane.as_mut() {
-                        l.flush();
+                        l.flush(true);
                     }
                 }
                 if self.playing {
@@ -879,7 +1030,7 @@ impl AudioThread {
         if let Err((token, path, e)) = fill_ring(t) {
             tracing::warn!("decode error in {}: {e}", path.display());
             self.track = None;
-            self.halt();
+            self.halt(false, Why::Error);
             let _ = self.ev.send(Event::Error { token: Some(token), error: e });
             let _ = self.ev.send(Event::Playing(false));
         }
@@ -887,6 +1038,11 @@ impl AudioThread {
 
     fn tick(&mut self) {
         let now = qpc_now_ns();
+        // 9章の1 の数え：音声スレッドが実際に起きた間隔
+        if self.watch_last_tick_ns != 0 {
+            self.woke.add(now.saturating_sub(self.watch_last_tick_ns));
+        }
+        self.watch_last_tick_ns = now;
         // スリープ明けなど音声スレッドが長く空いた：時計を止めて付け直す（13.1 の1）
         if self.last_tick_ns != 0 && now.saturating_sub(self.last_tick_ns) > ms_to_ns(tuning::STALL_RESET_MS) {
             let pos = self.clock.pos_at(self.last_tick_ns as f64);
@@ -894,6 +1050,7 @@ impl AudioThread {
             self.clock = Clock::new(rate, pos);
             self.reference = None;
             for s in self.slots.iter_mut() {
+                s.note_reentry(Why::Stall);
                 if let Some(l) = s.lane.as_mut() {
                     l.rewarm();
                 }
@@ -905,11 +1062,17 @@ impl AudioThread {
         self.last_tick_ns = now;
 
         self.update_sync();
-        for s in self.slots.iter_mut() {
+        for (i, s) in self.slots.iter_mut().enumerate() {
             if let Some(l) = s.lane.as_mut() {
                 l.poll();
+                // 知らせの「鳴る時刻」が跳んだ（つっかえなど。開発台帳の B15）：当てはめの点を跳んだ分ずらした
+                if let Some(ms) = l.timing.take_jump() {
+                    tracing::info!("output {i}: timing report jumped by {ms:+.1} ms; shifted the fit");
+                }
             }
         }
+        self.drop_dead_links();
+        self.refresh_waker();
         self.resolve_start(now);
         self.update_reference(now);
         self.decode(now);
@@ -919,6 +1082,58 @@ impl AudioThread {
         self.run_retries();
         self.run_device_notice();
         self.emit_position(false);
+        if let Some(line) = self.watch_step(now) {
+            tracing::info!("{line}");
+        }
+    }
+
+    /// 9章の1 の数え（プラグインの仕様。開発台帳の B25）。毎回の `tick` で、プラグインを通して鳴らしている出力に印を付ける。
+    /// `tuning::PLUGIN_WATCH_MS` ごとに、全部の数え（コールバックの音の穴・帰りのブロックの異常・起こし役・音声スレッドの間隔）を
+    /// 読んで 0 に戻し、その間にプラグインを通して鳴らしていた出力があればログの1行を返す（無ければ数えは捨てる）。
+    /// デバイスの名前は入れない
+    fn watch_step(&mut self, now: u64) -> Option<String> {
+        for s in self.slots.iter_mut() {
+            if let Some(l) = s.lane.as_ref() {
+                s.watch_rate = l.stream.rate;
+                if l.phase == Phase::Running && l.plugin_on() {
+                    s.watch_plugin = true;
+                }
+            }
+        }
+        if self.watch_since_ns == 0 {
+            self.watch_since_ns = now;
+            return None;
+        }
+        let window = now.saturating_sub(self.watch_since_ns);
+        if window < ms_to_ns(tuning::PLUGIN_WATCH_MS) {
+            return None;
+        }
+        self.watch_since_ns = now;
+        let callbacks = self.bank.take_counts();
+        let waker = self.waker.as_ref().map(|w| w.take_stats());
+        let woke = self.woke.take();
+        let mut outputs = Vec::new();
+        for (i, s) in self.slots.iter_mut().enumerate() {
+            if let Some(l) = s.lane.as_mut() {
+                let r = l.take_returns();
+                s.watch_returns.add(r);
+            }
+            let o = OutputWatch {
+                slot: i,
+                plugin: std::mem::take(&mut s.watch_plugin),
+                rate: s.watch_rate,
+                callback: callbacks[i],
+                returns: std::mem::take(&mut s.watch_returns),
+                reentries: std::mem::take(&mut s.watch_reentries),
+            };
+            if !o.is_empty() {
+                outputs.push(o);
+            }
+        }
+        if !outputs.iter().any(|o| o.plugin) {
+            return None;
+        }
+        Some(watch::line(window, tuning::PLUGIN_AHEAD_MS, &outputs, waker, woke))
     }
 
     /// 再生を始める：温まっている出力を少し待ってから、時計を「今＋80ms」で動かす。同じ時刻で全部の門が開く
@@ -933,7 +1148,9 @@ impl AudioThread {
                 .slots
                 .iter()
                 .filter_map(|s| s.lane.as_ref())
-                .any(|l| matches!(l.phase, Phase::Warming | Phase::Flushing));
+                .any(|l| matches!(l.phase, Phase::Warming | Phase::Flushing))
+            // 4段目（3.12）：プラグインの用意を待っている出力も、600ms までは待つ（過ぎたらほかの出力から始め、途中参加）
+            || (0..SLOTS).any(|i| self.slots[i].on() && self.slots[i].lane.is_some() && self.preparing(i));
         if waiting && since.elapsed() < START_WAIT {
             return;
         }
@@ -1026,18 +1243,21 @@ impl AudioThread {
         let rate = self.rate();
         let can_play = self.playing && self.start_pending.is_none() && self.clock.running() && self.track.is_some();
         for i in 0..SLOTS {
-            // 遅らせ量を変えた枠は入り直す
+            // 遅らせ量を変えた枠は入り直す。切る（3.7）
             if self.slots[i].delay_apply_at.is_some_and(|at| Instant::now() >= at) {
                 self.slots[i].delay_apply_at = None;
+                self.slots[i].note_reentry(Why::Delay);
                 if let Some(l) = self.slots[i].lane.as_mut() {
-                    l.flush();
+                    l.flush(true);
                 }
             }
             let delay = delay_frames(self.slots[i].delay_ms(), rate);
             let is_ref = self.reference == Some(i);
             let follow = self.sync_ok && self.reference.is_some() && !is_ref;
+            // 4段目（3.12）：プラグインの用意を待っている出力は、門を開けない（用意ができたら途中参加）
+            let prep = self.preparing(i);
             let Some(lane) = self.slots[i].lane.as_mut() else { continue };
-            if can_play && lane.phase == Phase::Idle {
+            if can_play && lane.phase == Phase::Idle && !prep {
                 if let Some(g) = plan_gate(&lane.timing, &self.clock, now, delay) {
                     if lane.arm(g, rate, delay, now) && is_ref {
                         // 基準が入り直した：門を過ぎてから、時計との差を覚え直す
@@ -1049,15 +1269,51 @@ impl AudioThread {
             if let Some(t) = self.track.as_ref() {
                 lane.fill(&t.ring);
             }
+            let mut reenter = None;
             if follow {
                 if let Control::Reenter(e) = lane.control(now, &self.clock) {
-                    tracing::info!("output {i}: off by {e:.1} ms; re-entering");
-                    lane.flush();
+                    reenter = Some(e);
+                }
+            }
+            if let Some(e) = reenter {
+                // 文の頭（`output {i}: off by {e} ms; re-entering`）は変えない。括弧の中は入り直しの診断（開発台帳の B15）
+                tracing::info!("output {i}: off by {e:.1} ms; re-entering ({})", self.sync_detail(now));
+                // 同期の入り直し：切らない（9章の4で回数を測ってから決める。3.7）
+                self.slots[i].note_reentry(Why::Sync);
+                if let Some(lane) = self.slots[i].lane.as_mut() {
+                    lane.flush(false);
                 }
             }
         }
     }
 
+    /// 入り直しのログに添える数（開発台帳の B15 の診断）：基準の枠・時計が基準の見積もりからどれだけ離れているか（ms。＋は時計が先）・
+    /// 鳴らしている出力ごとの、知らせの跳び（`StreamTiming::drift_ms`。＋は知らせが遅い側へ跳んだ）と揺れ。
+    /// つっかえのあと、どちらの出力の知らせが跳んだか（基準か、入り直す側か）を、録った音と比べて見分けるため
+    fn sync_detail(&self, now: u64) -> String {
+        let rate = self.rate().max(1) as f64;
+        let mut parts = vec![format!("reference {}", self.reference.map_or("-".to_string(), |r| r.to_string()))];
+        if let Some(r) = self.reference {
+            if let Some(lane) = self.slots[r].lane.as_ref() {
+                if let Some(p) = lane.song_pos_at(now as f64) {
+                    let pos = p + delay_frames(self.slots[r].delay_ms(), self.rate()) + self.ref_offset;
+                    parts.push(format!("clock - reference {:+.1} ms", (self.clock.pos_at(now as f64) - pos) * 1000.0 / rate));
+                }
+            }
+        }
+        for (j, s) in self.slots.iter().enumerate() {
+            let Some(l) = s.lane.as_ref().filter(|l| l.phase == Phase::Running) else { continue };
+            let drift = l.timing.drift_ms().map_or("-".to_string(), |d| format!("{d:+.1}"));
+            let jitter = l.timing.jitter_ms().map_or("-".to_string(), |d| format!("{d:.2}"));
+            let last = l.timing.last_jump_ms.map_or("-".to_string(), |d| format!("{d:+.1}"));
+            parts.push(format!("output {j}: drift from the 30 s fit {drift} ms, jumps {} (last {last} ms), jitter {jitter} ms", l.timing.jumps));
+        }
+        parts.join("; ")
+    }
+
+    /// 曲の終わり：時計が「曲の長さ＋遅らせ量の最大」に届いたら終える（L は足さない。足すと曲間が出力ごとにそろわない）。
+    /// 押し出し済みを待たない（プラグインの仕様 3.6）。鳴る時刻を過ぎて返った音はコールバックが読み捨てるので、待っても
+    /// 取り戻せる音が無く、次の曲が遅れるだけのため。押し出し済みでない出力があれば、ログに1行だけ出す
     fn check_end(&mut self, now: u64) {
         if !self.playing || self.start_pending.is_some() {
             return;
@@ -1071,12 +1327,22 @@ impl AudioThread {
             None => false,
         };
         if ended {
+            let missing = self.push_out_missing_slots();
+            if !missing.is_empty() {
+                tracing::warn!("outputs {missing:?}: the plugin tail had not come back when the track ended");
+            }
             let token = self.current_token().unwrap_or(0);
             self.emit_position(true);
             self.track = None;
-            self.halt();
+            // 曲の終わり：切らない（次の Load で切る。3.7）
+            self.halt(false, Why::Track);
             self.emit(Event::Ended { token });
         }
+    }
+
+    /// Running でプラグインを通していて、押し出し済みでない出力の枠（曲の終わりのログに使う）
+    fn push_out_missing_slots(&self) -> Vec<usize> {
+        (0..SLOTS).filter(|&i| self.slots[i].lane.as_ref().is_some_and(|l| l.push_out_missing())).collect()
     }
 
     /// つなぎ直しの予定が来た枠を試す。失敗の数え方（何回目か）は予定に持ち、結果を受けた `finish_open` が次の予定を決める。
@@ -1566,5 +1832,902 @@ mod tests {
         // 同じデバイスのまま（設定が変わらない）なら、何も知らせない（司令塔も状態を消さない）
         t.set_outputs(one("test:twin-2"));
         assert_eq!(ev.try_iter().count(), 0);
+    }
+
+    // ---- プラグインの仕様 10.1 の `audio::thread`（1段目：「切るか」・受け渡しの付け替え・曲の終わりの押し出し待ち）。
+    // デバイスは開かない（`OutputStream::test_pair`）。子の代わりは `plugin_link::fake`
+
+    use super::super::lane::Phase;
+    use super::super::output::{OutputStream, TestSink};
+    use super::super::plugin_link::{fake, PluginLink};
+    use super::super::sync::{ms_to_ns, tuning};
+    use super::Command as Cmd;
+    use std::sync::{Arc, Mutex};
+
+    const T0: u64 = 1_000_000_000;
+    const NOW: u64 = 2_000_000_000;
+    const OUT_RATE: u32 = 48_000;
+
+    fn sine() -> std::path::PathBuf {
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests").join("fixtures").join("sine.wav")
+    }
+
+    fn test_stream() -> (OutputStream, TestSink) {
+        let (stream, mut sink) = OutputStream::test_pair(OUT_RATE, 2);
+        sink.feed_timing(T0, 100);
+        (stream, sink)
+    }
+
+    /// 枠0に、温まった Lane（偽物の受け渡しつき）を置いて、曲を開く
+    fn plugin_thread(
+        latency: usize,
+    ) -> (AudioThread, TestSink, Arc<Mutex<fake::FakeState>>, crossbeam_channel::Receiver<Event>, crossbeam_channel::Receiver<OpenRequest>)
+    {
+        let (mut t, ev, open_rx) = quiet_thread();
+        t.slots[0].spec = Some(OutputSpec { device_id: Some("test:lane".into()), on: true, delay_ms: 0 });
+        let (stream, sink) = test_stream();
+        let (link, st) = fake::link(OUT_RATE, latency, 4_800, 0.0);
+        let mut lane = super::Lane::new(stream, Some(link));
+        lane.poll();
+        t.slots[0].lane = Some(lane);
+        t.load(sine(), 0, false, 1);
+        (t, sink, st, ev, open_rx)
+    }
+
+    fn lane(t: &AudioThread) -> &super::Lane {
+        t.slots[0].lane.as_ref().expect("lane")
+    }
+
+    /// 輪を空にし終えたことにして、`now` から鳴らし始め、門を開けて送る。位置は曲の輪に残っている頭
+    /// （`halt` は本物の QPC で時計を止めるので、テストの時刻とは合わない。ここで付け直す）
+    fn go(t: &mut AudioThread, sink: &mut TestSink, now: u64) {
+        sink.ack_flush();
+        t.slots[0].lane.as_mut().unwrap().poll();
+        assert_eq!(lane(t).phase, Phase::Idle);
+        t.playing = true;
+        t.start_pending = None;
+        let pos = t.track.as_ref().unwrap().ring.start_frame() as f64;
+        t.clock.start_at(now, pos);
+        t.decode(now);
+        t.drive_lanes(now);
+        assert_eq!(lane(t).phase, Phase::Running);
+    }
+
+    /// いちばん新しい世代で、最初に送ったブロックに「切る」が付いていたか
+    fn first_block_cut(st: &Arc<Mutex<fake::FakeState>>) -> bool {
+        let s = st.lock().unwrap();
+        let gen = s.sent.iter().map(|h| h.generation).max().expect("nothing sent");
+        s.sent.iter().find(|h| h.generation == gen).unwrap().cut
+    }
+
+    /// 「切るか」（3.7 の表）：Load・シーク・遅らせ量の変更で付く。一時停止→再開・Stop・同期の入り直しでは付かない。
+    /// 一時停止中にシークしたら、再開の最初のブロックで切る（OR）
+    #[test]
+    fn cut_follows_the_table() {
+        let (mut t, mut sink, st, _ev, _open) = plugin_thread(480);
+        assert!(lane(&t).cut_pending(), "Load / a new lane must cut");
+        go(&mut t, &mut sink, NOW);
+        assert!(first_block_cut(&st));
+        assert!(!lane(&t).cut_pending());
+        // 一時停止 → 再開：切らない
+        t.handle(Cmd::Pause);
+        assert!(!lane(&t).cut_pending());
+        t.handle(Cmd::Play);
+        assert!(!lane(&t).cut_pending());
+        go(&mut t, &mut sink, NOW);
+        assert!(!first_block_cut(&st));
+        // シーク：切る
+        t.handle(Cmd::Seek(500));
+        assert!(lane(&t).cut_pending());
+        go(&mut t, &mut sink, NOW);
+        assert!(first_block_cut(&st));
+        // 一時停止中のシーク → 再開で切る
+        t.handle(Cmd::Pause);
+        t.handle(Cmd::Seek(1000));
+        t.handle(Cmd::Play);
+        assert!(lane(&t).cut_pending());
+        go(&mut t, &mut sink, NOW);
+        assert!(first_block_cut(&st));
+        // 遅らせ量の変更：つまみを止めて約150ms 後に入り直すときに切る
+        t.set_outputs([Some(OutputSpec { device_id: Some("test:lane".into()), on: true, delay_ms: 100 }), None, None]);
+        assert!(!lane(&t).cut_pending());
+        t.slots[0].delay_apply_at = Some(Instant::now() - Duration::from_millis(1));
+        t.drive_lanes(NOW);
+        assert_eq!(lane(&t).phase, Phase::Flushing);
+        assert!(lane(&t).cut_pending());
+        go(&mut t, &mut sink, NOW);
+        assert!(first_block_cut(&st));
+        // 同期の入り直し（ずれ 20ms 超え）：切らない
+        t.reference = Some(1);
+        let pos = t.clock.pos_at(NOW as f64);
+        t.clock.start_at(NOW, pos + 4_410.0);
+        t.drive_lanes(NOW + ms_to_ns(tuning::CONTROL_INTERVAL_MS));
+        assert_eq!(lane(&t).phase, Phase::Flushing, "did not re-enter");
+        assert!(!lane(&t).cut_pending());
+        t.reference = None;
+        go(&mut t, &mut sink, NOW);
+        assert!(!first_block_cut(&st));
+        // Stop：切らない（次の Load で切る）
+        t.handle(Cmd::Stop);
+        assert!(!lane(&t).cut_pending());
+        t.handle(Cmd::Load { path: sine(), start_ms: 0, play: false, token: 2 });
+        assert!(lane(&t).cut_pending());
+    }
+
+    /// 受け渡しの付け替え：Lane があれば入り直して次の門で切る。Lane が無い間は枠が預かり、開けた Lane に付ける。
+    /// 閉じた Lane の受け渡しは枠へ戻る
+    #[test]
+    fn set_plugin_reenters_and_is_kept_across_reopen() {
+        let (mut t, mut sink, _st, _ev, open_rx) = plugin_thread(0);
+        go(&mut t, &mut sink, NOW);
+        assert!(!lane(&t).cut_pending());
+        t.handle(Cmd::SetPlugin { slot: 0, link: None });
+        assert_eq!(lane(&t).phase, Phase::Flushing);
+        assert!(!lane(&t).plugin_on());
+        let (link, _st2) = fake::link(OUT_RATE, 480, 4_800, 0.0);
+        t.handle(Cmd::SetPlugin { slot: 0, link: Some(link) });
+        assert!(lane(&t).plugin_on() && lane(&t).cut_pending());
+        // 閉じる → 枠が預かる
+        t.close_lane(0);
+        assert!(t.slots[0].plugin.as_ref().is_some_and(|l: &PluginLink| l.latency == 480));
+        // Lane が無い間の付け替えも預かる
+        let (link, _st3) = fake::link(OUT_RATE, 960, 4_800, 0.0);
+        t.handle(Cmd::SetPlugin { slot: 0, link: Some(link) });
+        assert_eq!(t.slots[0].plugin.as_ref().map(|l| l.latency), Some(960));
+        // 開けた Lane に付ける。作り直した Lane は切る
+        let _ = open_rx.try_iter().count();
+        t.slots[0].opening = Some(77);
+        let (stream, _sink2) = test_stream();
+        t.finish_open(0, 77, Ok(Box::new(stream)), true);
+        assert!(t.slots[0].plugin.is_none());
+        assert!(lane(&t).plugin_on() && lane(&t).cut_pending());
+        // 範囲外の枠は何もしない
+        t.handle(Cmd::SetPlugin { slot: 9, link: None });
+    }
+
+    /// 4段目（3.12・A2）：プラグインの用意を待っている出力は門を開けない（レートの合わない受け渡しでも待つ）。
+    /// 再生を始めるときは最大 600ms 待ち、過ぎたらほかの出力から始める。合う受け渡しが付いたら開け、子が止まったら
+    /// 待つのをやめて素通りで鳴らす
+    #[test]
+    fn plugin_wait_keeps_the_gate_closed_until_the_plugins_are_ready() {
+        let (mut t, mut sink, _st, _ev, _open) = plugin_thread(480);
+        t.handle(Cmd::SetPlugin { slot: 0, link: None });
+        t.handle(Cmd::SetPluginWait { slot: 0, serial: Some(7) });
+        assert!(t.preparing(0));
+        sink.ack_flush();
+        t.slots[0].lane.as_mut().unwrap().poll();
+        assert_eq!(lane(&t).phase, Phase::Idle);
+        t.playing = true;
+        let pos = t.track.as_ref().unwrap().ring.start_frame() as f64;
+        t.clock.start_at(NOW, pos);
+        t.decode(NOW);
+        t.drive_lanes(NOW);
+        assert_eq!(lane(&t).phase, Phase::Idle, "the gate must stay closed while preparing");
+        // 再生を始めるとき：600ms までは待ち、過ぎたら始める（この出力はあとから途中参加）
+        t.start_pending = Some(Instant::now());
+        t.resolve_start(NOW);
+        assert!(t.start_pending.is_some(), "waits for the plugins up to START_WAIT");
+        t.start_pending = Some(Instant::now() - super::START_WAIT - Duration::from_millis(10));
+        t.resolve_start(NOW);
+        assert!(t.start_pending.is_none(), "starts the other outputs after START_WAIT");
+        // レートの合わない受け渡し（レートの設定し直しの途中）では、まだ待つ
+        let (mut other, _s1) = fake::link(44_100, 480, 4_800, 0.0);
+        other.serial = 7;
+        t.handle(Cmd::SetPlugin { slot: 0, link: Some(other) });
+        assert!(t.preparing(0));
+        // 合う受け渡しが付いた：待ち終わり、門を開ける
+        let (mut link, st2) = fake::link(OUT_RATE, 480, 4_800, 0.0);
+        link.serial = 7;
+        t.handle(Cmd::SetPlugin { slot: 0, link: Some(link) });
+        assert!(!t.preparing(0));
+        sink.ack_flush();
+        t.slots[0].lane.as_mut().unwrap().poll();
+        t.drive_lanes(NOW);
+        assert_eq!(lane(&t).phase, Phase::Running);
+        // 子が止まった：受け渡しを外し、待つのもやめる（素通りで鳴らす）
+        st2.lock().unwrap().dead = true;
+        t.drop_dead_links();
+        assert_eq!(t.slots[0].plugin_wait, None);
+        assert!(!t.preparing(0));
+        // 待つのをやめる知らせ（None）でも開く。範囲外の枠は何もしない
+        t.handle(Cmd::SetPluginWait { slot: 0, serial: Some(8) });
+        assert!(t.preparing(0));
+        t.handle(Cmd::SetPluginWait { slot: 0, serial: None });
+        assert!(!t.preparing(0));
+        t.handle(Cmd::SetPluginWait { slot: 9, serial: Some(1) });
+    }
+
+    /// 9章の1（開発台帳の B25）：1分ごとの1行。コールバック（中身は本物の `Renderer`。テストの代わりのコールバックも同じく枠の
+    /// 原子変数に足す）が門のあとで輪を空で見つけると、途中の穴として数え、頭の「途切れ」に入る。入り直して（シーク）新しい門で
+    /// 最初の音が出る前の穴は、鳴り始めの欠けとして別にし、頭の数に入れない。読むと 0 に戻る。
+    /// その1分にプラグインを通して鳴らしていた出力が無ければ、行を出さない
+    #[test]
+    fn the_minute_line_counts_holes_on_the_plugin_output() {
+        let (mut t, mut sink, st, _ev, _open) = plugin_thread(0);
+        sink.count_into(t.bank.clone(), 0);
+        let minute = ms_to_ns(tuning::PLUGIN_WATCH_MS);
+        // 数え始め（1分たっていない間は出さない）
+        assert_eq!(t.watch_step(NOW), None);
+        assert_eq!(t.watch_step(NOW + minute - 1), None);
+        // コールバックが Load の入り直しを済ませる（門は無いので穴にしない）
+        assert_eq!(sink.render(1, &mut vec![]), 0);
+        go(&mut t, &mut sink, NOW);
+        sink.start_device(sink.base().expect("gate"));
+        // 音声スレッドが止まったまま、コールバックだけが進む：送った分（先に書く量の上限ほど）を鳴らしたあと、輪が尽きる
+        let (mut gaps, mut gap_frames, mut played) = (0u64, 0u64, 0usize);
+        for _ in 0..10 {
+            let mut out = vec![];
+            let h = sink.render(480, &mut out);
+            played += out.len() / 2;
+            if h > 0 {
+                gaps += 1;
+                gap_frames += h as u64;
+            }
+        }
+        assert!(played > 0 && gaps > 0, "played {played}, gaps {gaps}");
+        let line = t.watch_step(NOW + minute).expect("a line while the plugin output plays");
+        let head = format!("plugin watch (60.0 s, ahead limit {} ms): dropouts on plugin outputs {gaps}; ", tuning::PLUGIN_AHEAD_MS);
+        assert!(line.starts_with(&head), "{line}");
+        let out0 = format!(
+            "output 0 (plugin): played {:.1} s, gaps {gaps} ({gap_frames} frames), start gaps 0 (0 frames), \
+             returns missing 0 / malformed 0 (0 frames silenced) / restarting 0 / unexpected 0, \
+             re-entries sync 0 / stall 0 / host stopped 0 / device 0 / error 0, \
+             by operation: track 0 / seek 0 / pause 0 / delay 0 / plugin 0; ",
+            played as f64 / OUT_RATE as f64
+        );
+        assert!(line.contains(&out0), "{line}");
+        assert!(line.ends_with("waker: off, timer every none, 0 return signals; audio thread woke every none"), "{line}");
+        // シークで入り直し、子が返さない：新しい門で最初の音が出る前の穴は、鳴り始めの欠け（頭の数に入れない）
+        st.lock().unwrap().hold = true;
+        t.handle(Cmd::Seek(500));
+        assert_eq!(sink.render(1, &mut vec![]), 0, "no gate while re-entering");
+        go(&mut t, &mut sink, NOW);
+        sink.start_device(sink.base().expect("gate"));
+        let start: usize = (0..3).map(|_| sink.render(480, &mut vec![])).sum();
+        assert_eq!(start, 1_440);
+        let line = t.watch_step(NOW + 2 * minute).expect("a line while the plugin output plays");
+        assert!(line.contains("dropouts on plugin outputs 0; "), "{line}");
+        assert!(line.contains("output 0 (plugin): played 0.0 s, gaps 0 (0 frames), start gaps 3 (1440 frames), "), "{line}");
+        // シークは操作の入り直しとして数え、頭の途切れには入れない
+        assert!(line.contains("re-entries sync 0 / stall 0 / host stopped 0 / device 0 / error 0, by operation: track 0 / seek 1 / "), "{line}");
+        // プラグインを外した（入り直し中で鳴っていない）1分は、行を出さない。数えは捨てる
+        t.handle(Cmd::SetPlugin { slot: 0, link: None });
+        assert_eq!(sink.render(480, &mut vec![]), 0);
+        assert_eq!(t.watch_step(NOW + 3 * minute), None);
+        assert_eq!(t.bank.take_counts()[0], crate::audio::output::CallbackTally::default());
+    }
+
+    /// 9章の1（検査1回目の指摘1）：鳴っていた出力の入り直しを、本物の道（命令・`tick`・`drive_lanes`・`drop_dead_links`・
+    /// デバイスの知らせ・部品の panic）で理由別に数える。入り直しの間の無音は門が無いのでコールバックの穴に出ないため。
+    /// 同期・音声スレッドの止まり・子が止まった・デバイス・曲を手放した、だけを頭の途切れに入れる。門の無い間の入り直し
+    /// （一時停止中のシーク）は数えない
+    #[test]
+    fn reentries_are_counted_by_reason_and_unplanned_ones_are_dropouts() {
+        let (mut t, mut sink, _st, _ev, _open) = plugin_thread(0);
+        let minute = ms_to_ns(tuning::PLUGIN_WATCH_MS);
+        go(&mut t, &mut sink, NOW);
+        // 数え始め（本物の時刻。下の `tick` も本物の時刻で同じ1分の中を数える）。プラグインを通して鳴らしている印も付く
+        assert_eq!(t.watch_step(super::qpc_now_ns()), None);
+        // 同期の入り直し（ずれ 20ms 超え）
+        t.reference = Some(1);
+        let pos = t.clock.pos_at(NOW as f64);
+        t.clock.start_at(NOW, pos + 4_410.0);
+        t.drive_lanes(NOW + ms_to_ns(tuning::CONTROL_INTERVAL_MS));
+        assert_eq!(lane(&t).phase, Phase::Flushing, "did not re-enter");
+        t.reference = None;
+        go(&mut t, &mut sink, NOW);
+        // シーク。一時停止中のシークは、門が無いので数えない
+        t.handle(Cmd::Seek(500));
+        go(&mut t, &mut sink, NOW);
+        t.handle(Cmd::Pause);
+        t.handle(Cmd::Seek(700));
+        go(&mut t, &mut sink, NOW);
+        // 遅らせ量
+        t.set_outputs([Some(OutputSpec { device_id: Some("test:lane".into()), on: true, delay_ms: 100 }), None, None]);
+        t.slots[0].delay_apply_at = Some(Instant::now() - Duration::from_millis(1));
+        t.drive_lanes(NOW);
+        go(&mut t, &mut sink, NOW);
+        // 受け渡しの付け替え（司令塔から）
+        let (link, st2) = fake::link(OUT_RATE, 0, 4_800, 0.0);
+        t.handle(Cmd::SetPlugin { slot: 0, link: Some(link) });
+        go(&mut t, &mut sink, NOW);
+        // 子が止まった：素通りで入り直す
+        st2.lock().unwrap().dead = true;
+        t.drop_dead_links();
+        assert!(!lane(&t).plugin_on());
+        go(&mut t, &mut sink, NOW);
+        // 曲を開く
+        t.handle(Cmd::Load { path: sine(), start_ms: 0, play: false, token: 2 });
+        go(&mut t, &mut sink, NOW);
+        // 音声スレッドが 1 秒より長く止まった（本物の `tick`）
+        t.last_tick_ns = super::qpc_now_ns() - 2_000_000_000;
+        t.tick();
+        assert_ne!(lane(&t).phase, Phase::Running, "did not rewarm");
+        // デバイスのストリームが止まった（作り直した出力で）
+        let (stream, mut sink2) = test_stream();
+        let mut l = super::Lane::new(stream, None);
+        l.poll();
+        t.slots[0].lane = Some(l);
+        go(&mut t, &mut sink2, NOW);
+        t.handle_internal(super::Internal::StreamError {
+            slot: 0,
+            serial: 0,
+            kind: cpal::ErrorKind::DeviceNotAvailable,
+            msg: "test".into(),
+        });
+        assert!(t.slots[0].lane.is_none());
+        // 部品の panic で曲を手放した（また作り直した出力で）
+        let (stream, mut sink3) = test_stream();
+        let mut l = super::Lane::new(stream, None);
+        l.poll();
+        t.slots[0].lane = Some(l);
+        t.slots[0].opening = None;
+        go(&mut t, &mut sink3, NOW);
+        t.handle_guarded(Command::TestPanic);
+        assert!(t.track.is_none());
+        let line = t.watch_step(super::qpc_now_ns() + minute).expect("a line while the plugin output plays");
+        assert!(line.contains("dropouts on plugin outputs 5; "), "{line}");
+        assert!(
+            line.contains(
+                "output 0 (plugin): played 0.0 s, gaps 0 (0 frames), start gaps 0 (0 frames), \
+                 returns missing 0 / malformed 0 (0 frames silenced) / restarting 0 / unexpected 0, \
+                 re-entries sync 1 / stall 1 / host stopped 1 / device 1 / error 1, \
+                 by operation: track 1 / seek 1 / pause 1 / delay 1 / plugin 1; "
+            ),
+            "{line}"
+        );
+        // 読むと 0 に戻る
+        assert_eq!(t.slots[0].watch_reentries, super::Reentries::default());
+    }
+
+    /// 曲を読み切ったことにし、時計を曲の終わりの `before` フレーム前に置く（戻り値は曲の終わりのフレーム）
+    fn at_end(t: &mut AudioThread, now: u64, before: f64) -> i64 {
+        let tr = t.track.as_mut().unwrap();
+        tr.staged.clear();
+        tr.eof = true;
+        tr.ring.set_eof();
+        let end = tr.ring.end_frame().unwrap();
+        t.clock.start_at(now, end as f64 - before);
+        end
+    }
+
+    fn ended(ev: &crossbeam_channel::Receiver<Event>) -> bool {
+        ev.try_iter().any(|e| matches!(e, Event::Ended { .. }))
+    }
+
+    /// 曲の終わり：押し出し済みでなくても待たずに終える（ログに出す枠は分かる）。
+    /// 時計の終わりの判定に L を足していない（時計が終わりの 1 フレーム前なら終わらず、届いたその時に終わる）
+    #[test]
+    fn check_end_does_not_wait_for_the_push_out() {
+        // 立っていない（子が遅い）：待たずに終える
+        let (mut t, mut sink, st, ev, _open) = plugin_thread(480);
+        go(&mut t, &mut sink, NOW);
+        st.lock().unwrap().hold = true;
+        at_end(&mut t, NOW, 0.0);
+        assert!(lane(&t).push_out_missing());
+        assert_eq!(t.push_out_missing_slots(), vec![0]);
+        let _ = ev.try_iter().count();
+        t.check_end(NOW);
+        assert!(ended(&ev) && t.track.is_none(), "must not wait");
+
+        // 立っている。L（0.1 秒）を足していない
+        let (mut t, mut sink, _st, ev, _open) = plugin_thread(4_800);
+        go(&mut t, &mut sink, NOW);
+        at_end(&mut t, NOW, 1.0);
+        for _ in 0..400 {
+            let tr = t.track.as_ref().unwrap();
+            t.slots[0].lane.as_mut().unwrap().fill(&tr.ring);
+            sink.drain();
+            if !lane(&t).push_out_missing() {
+                break;
+            }
+        }
+        assert!(!lane(&t).push_out_missing(), "never pushed out");
+        assert!(t.push_out_missing_slots().is_empty());
+        let _ = ev.try_iter().count();
+        t.check_end(NOW);
+        assert!(!ended(&ev));
+        let end = t.track.as_ref().unwrap().ring.end_frame().unwrap();
+        t.clock.start_at(NOW, end as f64);
+        t.check_end(NOW);
+        assert!(ended(&ev), "must end exactly at the clock's end (no L added)");
+    }
+
+    /// ログに出す（押し出し済みを見る）のは Running でプラグインを通している出力だけ：受け渡しの無い出力・
+    /// レートの合わない受け渡し・入り直している途中（Running でない）・Lane の無い枠は数えない
+    #[test]
+    fn push_out_is_checked_only_on_running_plugin_outputs() {
+        let mismatched = fake::link(44_100, 480, 4_800, 0.0);
+        mismatched.1.lock().unwrap().hold = true;
+        for (name, link) in [("no link", None), ("rate mismatch", Some(mismatched.0))] {
+            let (mut t, mut sink, _st, ev, _open) = plugin_thread(480);
+            t.handle(Cmd::SetPlugin { slot: 0, link });
+            go(&mut t, &mut sink, NOW);
+            at_end(&mut t, NOW, 0.0);
+            assert!(!lane(&t).push_out_missing(), "{name}");
+            assert!(t.push_out_missing_slots().is_empty(), "{name}");
+            let _ = ev.try_iter().count();
+            t.check_end(NOW);
+            assert!(ended(&ev), "{name}");
+        }
+        // 入り直している途中（Running でない）
+        let (mut t, mut sink, st, ev, _open) = plugin_thread(480);
+        go(&mut t, &mut sink, NOW);
+        st.lock().unwrap().hold = true;
+        t.slots[0].lane.as_mut().unwrap().flush(false);
+        at_end(&mut t, NOW, 0.0);
+        assert!(!lane(&t).push_out_missing());
+        assert!(t.push_out_missing_slots().is_empty());
+        let _ = ev.try_iter().count();
+        t.check_end(NOW);
+        assert!(ended(&ev), "flushing");
+        // 切断中・オフ（Lane が無い）の枠に受け渡しを預けていても待たない
+        let (mut t, mut sink, _st, ev, _open) = plugin_thread(480);
+        t.handle(Cmd::SetPlugin { slot: 0, link: None });
+        let (link, st2) = fake::link(OUT_RATE, 480, 4_800, 0.0);
+        st2.lock().unwrap().hold = true;
+        t.handle(Cmd::SetPlugin { slot: 1, link: Some(link) });
+        assert!(t.slots[1].plugin.is_some() && t.slots[1].lane.is_none());
+        go(&mut t, &mut sink, NOW);
+        at_end(&mut t, NOW, 0.0);
+        assert!(t.push_out_missing_slots().is_empty());
+        let _ = ev.try_iter().count();
+        t.check_end(NOW);
+        assert!(ended(&ev));
+    }
+
+    /// 2段目（3.9）：子が止まった（`alive` が false）受け渡しは外して素通りで入り直し、再生を続ける。
+    /// 枠が預かっている受け渡しも、子が止まっていれば捨てる。起こし役が無い（テスト）ときも何も起きない
+    #[test]
+    fn a_dead_link_is_dropped_and_playback_continues_without_plugins() {
+        let (mut t, mut sink, st, _ev, _open) = plugin_thread(480);
+        go(&mut t, &mut sink, NOW);
+        assert!(lane(&t).plugin_on());
+        st.lock().unwrap().dead = true;
+        t.drop_dead_links();
+        t.refresh_waker();
+        assert!(lane(&t).link().is_none(), "the dead link must be dropped");
+        assert_eq!(lane(&t).phase, Phase::Flushing, "must re-enter");
+        // 素通りで入り直す（門を開け直す）
+        go(&mut t, &mut sink, NOW);
+        assert!(!lane(&t).plugin_on());
+        let tr = t.track.as_ref().unwrap();
+        t.slots[0].lane.as_mut().unwrap().fill(&tr.ring);
+        assert!(sink.frames() > 0, "nothing was written without plugins");
+        // Lane の無い枠に預けた受け渡しも、子が止まっていれば捨てる
+        let (link, st2) = fake::link(OUT_RATE, 480, 4_800, 0.0);
+        t.handle(Cmd::SetPlugin { slot: 1, link: Some(link) });
+        t.drop_dead_links();
+        assert!(t.slots[1].plugin.is_some());
+        st2.lock().unwrap().dead = true;
+        t.drop_dead_links();
+        assert!(t.slots[1].plugin.is_none());
+    }
+
+    // ---- 開発台帳の B15（2つの出力で鳴らしている途中のつっかえ）。デバイスは開かない（`OutputStream::test_pair`）。
+    // 作り物のデバイスで「本当に鳴る時刻」と「cpal の知らせ（playback）」を別々に作り、2つの出力のずれを本当に鳴る時刻で見る。
+    // 音声スレッドの中身（基準の決め方・時計の寄せ方・ずれの直し・入り直し）は本物。曲は 0.5 秒おきのクリック（1 フレームだけ 0.9）
+
+    use super::super::song_ring::SongRing;
+    use super::super::sync::Clock;
+
+    /// コールバックの間隔（10ms）と、鳴る時刻のどれだけ前にコールバックが来るか
+    const B15_PERIOD: usize = 480;
+    const B15_LEAD_NS: f64 = 20e6;
+    /// 音声スレッドを回す間隔
+    const B15_TICK_NS: u64 = 2_000_000;
+
+    /// 作り物のデバイス1本。フレーム d が本当に鳴る時刻 ＝ `real0` ＋ d ／ レート、cpal が知らせる鳴る時刻 ＝ `told0` ＋ d ／ レート。
+    /// コールバックは、そのコールバックの最初のフレームが本当に鳴る `B15_LEAD_NS` 前に来る（つっかえで本当に遅れれば、コールバックも遅れる）
+    struct FakeDevice {
+        sink: TestSink,
+        /// 次にコールバックが書くフレーム
+        next: u64,
+        real0: f64,
+        told0: f64,
+        /// 本当に鳴ったクリックの時刻（ns）
+        clicks: Vec<f64>,
+        /// 知らせだけが一時的に外れる高原：外れ（ns）と、残りのコールバックの回数
+        plateau: (f64, u32),
+    }
+
+    impl FakeDevice {
+        fn new(sink: TestSink, t0: f64) -> Self {
+            Self { sink, next: 0, real0: t0, told0: t0, clicks: vec![], plateau: (0.0, 0) }
+        }
+        fn real_ns(&self, d: u64) -> f64 {
+            self.real0 + d as f64 * 1e9 / OUT_RATE as f64
+        }
+        fn told_ns(&self, d: u64) -> f64 {
+            self.told0 + d as f64 * 1e9 / OUT_RATE as f64
+        }
+        /// つっかえ：これから書くフレームが本当に `real_ms` 遅れて鳴り、知らせは `told_ms` 遅れる
+        fn stall(&mut self, real_ms: f64, told_ms: f64) {
+            self.real0 += real_ms * 1e6;
+            self.told0 += told_ms * 1e6;
+        }
+        /// 高原：これから `n` 回のコールバックだけ、知らせが `told_ms` 外れ、そのあと元に戻る（本当の音は動かない）
+        fn plateau(&mut self, told_ms: f64, n: u32) {
+            self.plateau = (told_ms * 1e6, n);
+        }
+        /// `now` までに来るコールバックを回し、鳴ったクリックの本当の時刻を覚える
+        fn run_until(&mut self, now: u64) {
+            while self.real_ns(self.next) - B15_LEAD_NS <= now as f64 {
+                let cb = (self.real_ns(self.next) - B15_LEAD_NS).max(0.0) as u64;
+                let bump = if self.plateau.1 > 0 {
+                    self.plateau.1 -= 1;
+                    self.plateau.0
+                } else {
+                    0.0
+                };
+                self.sink.push_timing(cb, (self.told_ns(self.next) + bump).max(0.0) as u64);
+                for (i, v) in self.sink.render_left(B15_PERIOD).into_iter().enumerate() {
+                    if v > 0.5 {
+                        let at = self.real_ns(self.next + i as u64);
+                        if self.clicks.last().map_or(true, |&c| at - c > 10e6) {
+                            self.clicks.push(at);
+                        }
+                    }
+                }
+                self.next += B15_PERIOD as u64;
+            }
+        }
+    }
+
+    /// 曲の側の輪にクリックの曲を詰める（デコードの代わり。もう誰も読まない所は捨てる）
+    fn b15_feed(t: &mut AudioThread, now: u64) {
+        let clock_pos = t.clock.pos_at(now as f64);
+        let lanes_min = t.slots.iter().filter_map(|s| s.lane.as_ref().and_then(|l| l.feed_pos())).min();
+        let tr = t.track.as_mut().unwrap();
+        let mut keep = (clock_pos - OUT_RATE as f64).floor() as i64;
+        if let Some(m) = lanes_min {
+            keep = keep.min(m);
+        }
+        tr.ring.drop_before(keep);
+        let from = tr.ring.written_end();
+        let n = tr.ring.free_frames() as i64;
+        let v: Vec<f32> = (from..from + n)
+            .flat_map(|f| {
+                let x = if f.rem_euclid(24_000) == 12_000 { 0.9 } else { 0.0 };
+                [x, x]
+            })
+            .collect();
+        tr.ring.push(&v);
+    }
+
+    /// 1回ぶんの結果
+    struct B15Run {
+        /// 本当に鳴る時刻の差（出力1 − 出力0。ms。＋は出力1が遅い）：つっかえの前の 6 秒の中央値と、終わりの 5 秒の中央値
+        before_ms: f64,
+        after_ms: f64,
+        /// 音声スレッドの見積もりの上の差（同じ向き）：終わりのとき
+        believed_ms: f64,
+        /// 同じ差の、つっかえから終わりまでの絶対値の最大（ms。入り直しの間は数えない）
+        believed_worst_ms: f64,
+        /// 出力1が同期で入り直した時刻（つっかえからの秒）
+        reentry_at: Vec<f64>,
+        /// つっかえからの秒と、本当に鳴る時刻の差（ms。クリックごと）
+        pairs: Vec<(f64, f64)>,
+        /// 出力ごとの、知らせの跳びとして扱った回数と最後の跳び（ms）
+        jumps: [(u64, Option<f64>); 2],
+    }
+
+    impl B15Run {
+        /// つっかえから `from_s` 秒より後の、本当に鳴る時刻の差の絶対値の最大（ms）
+        fn worst_after(&self, from_s: f64) -> f64 {
+            self.pairs.iter().filter(|p| p.0 >= from_s).map(|p| p.1.abs()).fold(0.0, f64::max)
+        }
+        fn text(&self) -> String {
+            let trace: Vec<String> = self.pairs.iter().step_by(4).map(|(t, d)| format!("{t:.1}s {d:+.1}")).collect();
+            format!(
+                "before {:+.2} ms, after {:+.2} ms, believed {:+.2} ms (worst {:.2}), re-entries at {:?} s, jumps {:?}; {}",
+                self.before_ms,
+                self.after_ms,
+                self.believed_ms,
+                self.believed_worst_ms,
+                self.reentry_at,
+                self.jumps,
+                trace.join(" / ")
+            )
+        }
+    }
+
+    /// 2つの出力（枠0・1）で、温めて 2.5 秒・鳴らして 10 秒のあと、`stalls[i]`（本当の遅れ ms, 知らせの遅れ ms）のつっかえを入れ、
+    /// `after_s` 秒鳴らす。枠1のデバイスは、枠0より 3.3ms 遅れた時刻の格子で動く
+    fn b15_run(stalls: [(f64, f64); 2], after_s: f64) -> B15Run {
+        b15_run_with(
+            |devs: &mut [FakeDevice]| {
+                for (d, &(real, told)) in devs.iter_mut().zip(stalls.iter()) {
+                    d.stall(real, told);
+                }
+            },
+            after_s,
+        )
+    }
+
+    /// `b15_run` の、つっかえの代わりに `at_stall` を呼ぶ形（10 秒鳴らしたところで、2つのデバイスに何かを起こす）
+    fn b15_run_with(at_stall: impl Fn(&mut [FakeDevice]), after_s: f64) -> B15Run {
+        let (mut t, _ev, _open) = quiet_thread();
+        let mut devs = vec![];
+        for i in 0..2 {
+            t.slots[i].spec = Some(OutputSpec { device_id: Some(format!("test:b15-{i}")), on: true, delay_ms: 0 });
+            let (stream, sink) = OutputStream::test_pair(OUT_RATE, 2);
+            t.slots[i].lane = Some(super::Lane::new(stream, None));
+            devs.push(FakeDevice::new(sink, T0 as f64 + i as f64 * 3.3e6));
+        }
+        t.load(sine(), 0, false, 1);
+        {
+            let tr = t.track.as_mut().unwrap();
+            tr.ring = SongRing::new(OUT_RATE, 0);
+            tr.staged.clear();
+            tr.eof = false;
+        }
+        t.clock = Clock::new(OUT_RATE, 0.0);
+        let mut now = T0;
+        let tick = |t: &mut AudioThread, devs: &mut Vec<FakeDevice>, now: u64| {
+            for d in devs.iter_mut() {
+                d.run_until(now);
+            }
+            for s in t.slots.iter_mut() {
+                if let Some(l) = s.lane.as_mut() {
+                    l.poll();
+                }
+            }
+            t.update_reference(now);
+            b15_feed(t, now);
+            t.drive_lanes(now);
+        };
+        let warm_end = T0 + 2_500_000_000;
+        while now < warm_end {
+            now += B15_TICK_NS;
+            tick(&mut t, &mut devs, now);
+        }
+        assert!(t.slots.iter().take(2).all(|s| s.lane.as_ref().is_some_and(|l| l.phase == Phase::Idle)), "the lanes did not warm up");
+        t.playing = true;
+        t.start_pending = None;
+        t.clock.start_at(now + ms_to_ns(tuning::GATE_LEAD_MS), 0.0);
+        t.ref_needs_offset = true;
+        let stall_at = now + 10_000_000_000;
+        let end = stall_at + (after_s * 1e9) as u64;
+        let mut stalled = false;
+        let mut reentry_at = vec![];
+        let mut was_running = false;
+        let mut believed_worst_ms = 0.0f64;
+        while now < end {
+            now += B15_TICK_NS;
+            if !stalled && now >= stall_at {
+                stalled = true;
+                at_stall(&mut devs);
+            }
+            tick(&mut t, &mut devs, now);
+            let running = t.slots[1].lane.as_ref().is_some_and(|l| l.phase == Phase::Running);
+            if stalled && was_running && t.slots[1].lane.as_ref().is_some_and(|l| l.phase == Phase::Flushing) {
+                reentry_at.push((now - stall_at) as f64 / 1e9);
+            }
+            was_running = running;
+            if stalled {
+                let p = |i: usize| t.slots[i].lane.as_ref().filter(|l| l.phase == Phase::Running).and_then(|l| l.song_pos_at(now as f64));
+                if let (Some(a), Some(b)) = (p(0), p(1)) {
+                    believed_worst_ms = believed_worst_ms.max(((a - b) * 1000.0 / OUT_RATE as f64).abs());
+                }
+            }
+        }
+        // 本当に鳴る時刻の差：出力0のクリックごとに、100ms の中にある出力1のクリック
+        let pairs: Vec<(f64, f64)> = devs[0]
+            .clicks
+            .iter()
+            .filter_map(|&a| devs[1].clicks.iter().find(|&&b| (b - a).abs() < 100e6).map(|&b| (a, (b - a) / 1e6)))
+            .collect();
+        let med = |lo: f64, hi: f64| {
+            let mut v: Vec<f64> = pairs.iter().filter(|p| p.0 >= lo && p.0 < hi).map(|p| p.1).collect();
+            assert!(v.len() >= 5, "too few clicks between {lo} and {hi}: {}", v.len());
+            v.sort_by(f64::total_cmp);
+            v[v.len() / 2]
+        };
+        let before_ms = med(stall_at as f64 - 6e9, stall_at as f64);
+        let after_ms = med(end as f64 - 5e9, end as f64);
+        let pos = |i: usize| t.slots[i].lane.as_ref().and_then(|l| l.song_pos_at(now as f64)).expect("running");
+        let believed_ms = (pos(0) - pos(1)) * 1000.0 / OUT_RATE as f64;
+        let jump = |i: usize| t.slots[i].lane.as_ref().map_or((0, None), |l| (l.timing.jumps, l.timing.last_jump_ms));
+        let jumps = [jump(0), jump(1)];
+        let pairs = pairs.iter().filter(|p| p.0 >= stall_at as f64).map(|p| ((p.0 - stall_at as f64) / 1e9, p.1)).collect();
+        B15Run { before_ms, after_ms, believed_ms, believed_worst_ms, reentry_at, pairs, jumps }
+    }
+
+    /// 開発台帳の B15：知らせ（cpal の playback）が本当の音と同じだけ跳ぶつっかえ（基準の出力が 8ms・追う側が 17.6ms・追う側が 25ms）。
+    /// 前は、3 秒と 30 秒の直線の当てはめが跳びを「速さ」として取り込み、位置が跳びの 1.3 倍ほどまで行き過ぎて入り直し
+    /// （追う側 17.6ms で1回・25ms で 1.1 秒おきに2回。B15 の記録の 0.9 秒おきの2回と同じ形）、速さの項が 30 秒ほど偏って、
+    /// 本当の音のずれが 25ms のつっかえのあと 20 秒かけて 18.5ms まで広がった。いまは跳びとして扱い（`StreamTiming::hold_as_jump`）、
+    /// 20ms を超える跳びは1回の入り直しでそろい、20ms までの跳びは入り直さずにずれの直しで戻る。
+    /// 戻り方のうち、PI 制御の行き過ぎ（17.6ms から戻るとき反対へ約 4ms）は係数の暫定の値によるもので、ここでは 5ms までを許す
+    /// （前は同じつっかえで 5.6〜6.3ms・18.5ms までさまよった）
+    #[test]
+    fn a_timing_jump_that_matches_the_sound_is_followed_without_wandering() {
+        // 追う側が 25ms：1回だけ入り直して、すぐそろう
+        let r = b15_run([(0.0, 0.0), (25.0, 25.0)], 40.0);
+        assert_eq!(r.reentry_at.len(), 1, "{}", r.text());
+        assert!(r.reentry_at[0] < 0.5, "{}", r.text());
+        assert!(r.worst_after(2.0) <= 1.0, "{}", r.text());
+        assert!(r.after_ms.abs() <= 1.0 && r.believed_ms.abs() <= 1.0, "{}", r.text());
+        // 追う側（枠1）が 17.6ms：20ms より小さいので入り直さず、ずれの直しで戻る
+        let r = b15_run([(0.0, 0.0), (17.6, 17.6)], 40.0);
+        assert!(r.reentry_at.is_empty(), "{}", r.text());
+        assert!(r.worst_after(20.0) <= 5.0, "{}", r.text());
+        assert_eq!(r.jumps[1].0, 1, "{}", r.text());
+        // 両方（基準 8ms・追う側 17.6ms。録った音の流れの途切れと同じ大きさ）
+        let r = b15_run([(8.0, 8.0), (17.6, 17.6)], 40.0);
+        assert!(r.reentry_at.is_empty(), "{}", r.text());
+        assert!(r.worst_after(20.0) <= 5.0, "{}", r.text());
+        assert_eq!((r.jumps[0].0, r.jumps[1].0), (1, 1), "{}", r.text());
+        // 基準（枠0）が本当に 8ms 遅れ、知らせも 8ms 遅れる
+        let r = b15_run([(8.0, 8.0), (0.0, 0.0)], 40.0);
+        assert!(r.before_ms.abs() < 0.5, "{}", r.text());
+        assert!(r.reentry_at.is_empty(), "{}", r.text());
+        assert!(r.worst_after(20.0) <= 5.0, "{}", r.text());
+        assert_eq!(r.jumps[0].0, 1, "{}", r.text());
+        assert!((r.jumps[0].1.unwrap() - 8.0).abs() < 0.5, "{}", r.text());
+    }
+
+    /// 検査 B-1：知らせ（cpal の playback）だけが同じだけ外れて、100ms より短くすぐ戻る高原（負荷など。本当の音は動かない）。
+    /// 跳びとして追わず（`tuning::TIMING_JUMP_HOLD_MS`）、今までどおり当てはめがならすので、入り直さず、見積もりの上の差も
+    /// 高原の 15% まで（+25ms が 8 回で約 2.9ms）、本当の音は 1ms の中。3 回でずらしていたときは、見積もりの上の差が高原と同じ
+    /// 大きさになり、+25ms が 8〜10 回の高原で 2 回入り直した（追う側でも基準の側でも）
+    #[test]
+    fn a_short_plateau_of_timing_reports_is_not_followed() {
+        for (slot, ms, n) in [(1usize, 25.0f64, 8u32), (0, 25.0, 8), (1, 5.0, 3), (0, -5.0, 10)] {
+            let r = b15_run_with(|d: &mut [FakeDevice]| d[slot].plateau(ms, n), 10.0);
+            let what = format!("slot {slot} {ms:+} ms x{n}: {}", r.text());
+            assert!(r.reentry_at.is_empty(), "{what}");
+            assert!(r.worst_after(0.0) <= 1.0, "{what}");
+            assert!(r.believed_worst_ms <= 0.15 * ms.abs(), "{what}");
+            assert_eq!((r.jumps[0].0, r.jumps[1].0), (0, 0), "{what}");
+        }
+    }
+
+    /// 開発台帳の B15 の再現（**いまは落ちる**。手で走らせる）：知らせ（cpal の playback）が、本当の音と食い違って跳ぶつっかえ。
+    /// 基準（枠0）は本当に 8ms 遅れて知らせも 8ms、追う側（枠1）は本当は遅れないのに知らせだけが 21ms 遅れる
+    /// （録った音で、付けない側が +8.1ms・付けた側は動かず、音声スレッドが付けた側を 20ms ほど動かした B15 の記録と同じ向き）。
+    /// 音声スレッドは知らせの上で2つをそろえるので、自分では合っていると見たまま（`believed_ms` は ±1.5ms）、本当の音は
+    /// 約 22ms ずれて残る（同時再生の目標の 10ms を超える）。基準の知らせが「本当は 8ms 遅れたのに 13ms 早まった」でも同じ形になる。
+    /// 知らせと音が食い違うかぎり、音声スレッドの中だけでは直せない（実際に鳴った音で確かめる仕組みが無い）
+    #[test]
+    #[ignore]
+    fn b15_a_timing_report_that_disagrees_with_the_sound_leaves_the_outputs_apart() {
+        let r = b15_run([(8.0, 8.0), (0.0, 21.0)], 40.0);
+        eprintln!("{}", r.text());
+        assert!(r.believed_ms.abs() <= 1.5, "the audio thread should believe they are in step: {}", r.text());
+        assert!(r.after_ms.abs() <= 10.0, "the outputs are {:+.1} ms apart in the real sound: {}", r.after_ms, r.text());
+    }
+}
+
+/// 2段目の結合テストの組み立て（`audio::plugin_testkit`。機能 `test-support` とテストのときだけ入る）。
+/// デバイスは開かない（`OutputStream::test_pair`）。時刻はテストが進める（10ms ずつ）。子は本物（`plugins::supervisor`）
+#[cfg(any(test, feature = "test-support"))]
+pub mod rig {
+    use std::path::PathBuf;
+    use std::sync::atomic::Ordering;
+    use std::sync::Arc;
+
+    use crossbeam_channel::Receiver;
+
+    use super::{AudioThread, OpenRequest};
+    use crate::audio::engine::{Event, OutputSpec};
+    use crate::audio::lane::{Lane, Phase};
+    use crate::audio::output::{OutputBank, OutputStream, TestSink};
+    use crate::audio::plugin_link::PluginLink;
+
+    const RATE: u32 = 48_000;
+    /// 出力のフレーム 0 が鳴る時刻と、始める時刻
+    const T0: u64 = 1_000_000_000;
+    const START: u64 = 2_000_000_000;
+
+    /// 音声スレッド（の中身）を、枠0の出力1つで回す。
+    /// **音の穴（門より後なのに出力の輪が足りず、コールバックが無音で出したフレーム）は、ふだんは許さない。**
+    /// `step` の中で穴が出たら、その場で落ちる（開発台帳の B14）。子をわざと落とす・固める・入り直すなど、穴が出るのが
+    /// 正しい動きの区間だけ、テストが `allow_holes` と `forbid_holes` で挟む
+    pub struct ThreadRig {
+        t: AudioThread,
+        sink: TestSink,
+        _ev: Receiver<Event>,
+        _open: Receiver<OpenRequest>,
+        now: u64,
+        /// 穴を許している区間の理由（None なら許さない）
+        holes_ok: Option<String>,
+        /// 許した区間に出た穴（フレーム。作ってからの合計）
+        allowed: u64,
+    }
+
+    impl ThreadRig {
+        /// 枠0に温まった出力（48kHz・2ch）を置いて受け渡しを付け、テストの音源（正弦波）を開いて鳴らし始める
+        pub fn new(link: Option<PluginLink>) -> Self {
+            let (ev_tx, ev_rx) = crossbeam_channel::unbounded();
+            let (open_tx, open_rx) = crossbeam_channel::unbounded();
+            let mut t = AudioThread::new(ev_tx, Arc::new(OutputBank::new()), open_tx, Default::default());
+            t.ever_loaded = true;
+            t.slots[0].spec = Some(OutputSpec { device_id: Some("test:rig".into()), on: true, delay_ms: 0 });
+            let (stream, mut sink) = OutputStream::test_pair(RATE, 2);
+            sink.feed_timing(T0, 1000);
+            let mut lane = Lane::new(stream, link);
+            lane.poll();
+            t.slots[0].lane = Some(lane);
+            let wav = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests").join("fixtures").join("sine.wav");
+            t.load(wav, 0, false, 1);
+            // `halt` は本物の時計で止めるので、テストの時刻で付け直して鳴らし始める
+            sink.ack_flush();
+            if let Some(l) = t.slots[0].lane.as_mut() {
+                l.poll();
+            }
+            t.playing = true;
+            t.start_pending = None;
+            let pos = t.track.as_ref().map(|tr| tr.ring.start_frame() as f64).unwrap_or(0.0);
+            t.clock.start_at(START, pos);
+            t.bank.paused.store(false, Ordering::Relaxed);
+            // コールバックは、今（START）鳴っているフレームの 10ms 先から書く
+            sink.start_device((START - T0) * RATE as u64 / 1_000_000_000 + (RATE / 100) as u64);
+            Self { t, sink, _ev: ev_rx, _open: open_rx, now: START, holes_ok: None, allowed: 0 }
+        }
+
+        /// 10ms 進める：コールバック（中身は本物の `Renderer`）が 10ms ぶん（480 フレーム）を読み、入り直しの途中なら輪を
+        /// 空にして世代を返す。そのあと音声スレッドの1回ぶん（子が止まった受け渡しを外す・デコード・門を開く・送る・受け取る）を
+        /// 回す。コールバックが出力の輪から読んで鳴らした音（左右を交互に）を返す。
+        /// コールバックは 10ms ごとに 10ms ぶんしか読まない（全部を取り出すと、先に書く量がいつも空いて見え、曲を一気に
+        /// 送りきってしまう。先に書く量はコールバックが読んだ所から数えるため。開発台帳の B13）。
+        /// 穴が出たら、`allow_holes` の区間の中でなければ落ちる（開発台帳の B14）
+        #[track_caller]
+        pub fn step(&mut self) -> Vec<f32> {
+            self.now += 10_000_000;
+            let mut out = Vec::new();
+            let holes = self.sink.render((RATE / 100) as usize, &mut out);
+            if holes > 0 {
+                match &self.holes_ok {
+                    Some(_) => self.allowed += holes as u64,
+                    None => panic!(
+                        "the output ring ran dry: {holes} of {} frames were silent at {} ms after the start \
+                         (plugin attached {}, running {}; holes are not allowed here)",
+                        RATE / 100,
+                        (self.now - START) / 1_000_000,
+                        self.plugin_attached(),
+                        self.running(),
+                    ),
+                }
+            }
+            if let Some(l) = self.t.slots[0].lane.as_mut() {
+                l.poll();
+            }
+            self.t.drop_dead_links();
+            self.t.decode(self.now);
+            self.t.drive_lanes(self.now);
+            out
+        }
+
+        /// ここから `forbid_holes` までは、穴が出ても落ちない（子をわざと落とす・固める・入り直すなど。`why` は区間の名前）。
+        /// 出た穴は `allowed_holes` に数える
+        pub fn allow_holes(&mut self, why: &str) {
+            self.holes_ok = Some(why.to_string());
+        }
+
+        /// 穴を許す区間を終える（ここから先に穴が出たら `step` が落ちる）。許した区間の名前を返す
+        pub fn forbid_holes(&mut self) -> Option<String> {
+            self.holes_ok.take()
+        }
+
+        /// 許した区間に出た穴（フレーム。作ってからの合計）
+        pub fn allowed_holes(&self) -> u64 {
+            self.allowed
+        }
+
+        fn lane(&self) -> Option<&Lane> {
+            self.t.slots[0].lane.as_ref()
+        }
+
+        /// 受け渡しが付いていて、プラグインを通している
+        pub fn plugin_attached(&self) -> bool {
+            self.lane().is_some_and(|l| l.plugin_on())
+        }
+
+        /// 門を開いて鳴らしている
+        pub fn running(&self) -> bool {
+            self.lane().is_some_and(|l| l.phase == Phase::Running)
+        }
     }
 }

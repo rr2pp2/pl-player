@@ -1,0 +1,9 @@
+# PL Player の試験用プラグイン（VST3）。docs\プラグイン_仕様.md 10.2。
+# アプリの組み立て（src-tauri）・配る物には入らない。結合テスト（src-tauri\tests\plugin_vst3.rs）が組んで、束（.vst3）にして使う。
+# 依存はアプリの Cargo.lock にある版だけ（vst3 =0.3.0 と、その依存の com-scrape-types =0.1.1）。--offline で組む
+[workspace]
+members = ["fx", "companion"]
+resolver = "2"
+
+[profile.release]
+opt-level = 2

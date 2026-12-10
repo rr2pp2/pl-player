@@ -3,3 +3,5 @@ dist/
 src-tauri/target/
 src-tauri/gen/
 release/
+test-plugins/target/
+src-tauri/target-fix/

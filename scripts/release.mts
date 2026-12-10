@@ -22,7 +22,8 @@
 //      - Releases に置く物：PL-Player-<版>.zip・PL-Player-<版>-x64-setup.exe・PL-Player-<版>-x64-portable.exe・PL-Player-<版>.sha256.txt
 //        GitHub は空白や英数字以外を含む資産の名前を変えるので、英数字と . _ - だけの名前にする。SHA256 の一覧もこの名前（フォルダなし）で書く
 //      - release\PL-Player-<版>\：zip の中身と同じもの（日本語の名前の exe 2つと、使う人向けの README（scripts/release-README.md から）と、
-//        v3.9.1 から「見本」フォルダ（立ち絵とスキンの見本と使い方。scripts/release-samples.mts））
+//        v3.9.1 から「見本」フォルダ（立ち絵とスキンの見本と使い方。scripts/release-samples.mts）、
+//        プラグイン（VST3）の4段目から第三者の表記 THIRD-PARTY-NOTICES.txt（リポジトリの THIRD-PARTY-NOTICES.md と同じ中身））
 //   5. zip を Windows の Expand-Archive で展開し、中身が置いた物と同じかを SHA256 で確かめる。SHA256 の一覧も読み直して照らす
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -34,6 +35,8 @@ import { makeZip } from "./release-zip.mts";
 import { SAMPLE_DIR, sampleFiles, type SampleFile } from "./release-samples.mts";
 
 const PORTABLE_NAME = "PL Player 3（インストールせずに使う）.exe";
+/** 第三者の表記（プラグイン VST3 の4段目）。zip に入れる名前 */
+export const NOTICES_NAME = "THIRD-PARTY-NOTICES.txt";
 
 /** GitHub Releases に置く物の名前。GitHub が名前を変えない文字（英数字と . _ -）だけにする */
 export function assetNames(version: string) {
@@ -372,6 +375,17 @@ function timestamp(d = new Date()): string {
   return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
 }
 
+/** 第三者の表記（THIRD-PARTY-NOTICES.md）を読む。無い・3つの表記の名前か MIT の文が見当たらなければ止める（zip に THIRD-PARTY-NOTICES.txt として入れる。プラグインの仕様 6章） */
+export function readNotices(project: string): string {
+  const path = join(project, "THIRD-PARTY-NOTICES.md");
+  if (!existsSync(path)) throw new Error("THIRD-PARTY-NOTICES.md がありません（VST 3 SDK・vst3・com-scrape-types の表記。配る物に入れる決まり）");
+  const text = readFileSync(path, "utf8").replace(/\r\n/g, "\n");
+  for (const need of ["Steinberg Media Technologies GmbH", "vst3 0.3.0", "com-scrape-types 0.1.1", "Permission is hereby granted"]) {
+    if (!text.includes(need)) throw new Error(`THIRD-PARTY-NOTICES.md に「${need}」がありません`);
+  }
+  return text;
+}
+
 /** 使う人向けの README を型から作る。「<版> で変えたこと」の見出しが無ければ止める（前の版の中身のまま配らないため） */
 export function renderReadme(template: string, version: string): string {
   // 改行は LF にそろえる（作業フォルダの型が CRLF で書き出されていても、配る README は同じ形にする）
@@ -439,8 +453,10 @@ function main() {
   for (const n of [assets.zip, assets.setup, assets.portable, assets.sums]) if (!isSafeAssetName(n)) fail(`Releases に置く名前に、GitHub が変える文字があります：${n}`);
 
   let readme: string;
+  let notices: string;
   try {
     readme = renderReadme(readFileSync(join(project, "scripts", "release-README.md"), "utf8"), version);
+    notices = readNotices(project);
   } catch (e) {
     fail((e as Error).message);
   }
@@ -627,6 +643,8 @@ function main() {
   mkdirSync(outDir, { recursive: true });
   for (const [src, n] of [[setup, setupName], [exe, PORTABLE_NAME]] as const) copyFileSync(src, join(outDir, n));
   writeFileSync(join(outDir, "README.md"), readme, "utf8");
+  // プラグイン（VST3。4段目。docs\プラグイン_仕様.md 6章）：VST 3 SDK・vst3・com-scrape-types の表記と MIT の全文。改行は LF のまま
+  writeFileSync(join(outDir, NOTICES_NAME), notices, "utf8");
   // v3.9.1：見本フォルダ（立ち絵とスキンの見本と使い方）。v3.11.0 からアイコンのフォルダ（アイコン/<くじら|ペンギン>/…。名前の区切りは /）も
   const samplePath = (name: string) => join(outDir, SAMPLE_DIR, ...name.split("/"));
   mkdirSync(join(outDir, SAMPLE_DIR), { recursive: true });
@@ -635,7 +653,7 @@ function main() {
     writeFileSync(samplePath(f.name), f.data);
   }
   const entries = [
-    ...[setupName, PORTABLE_NAME, "README.md"].map((n) => ({ name: `${assets.base}/${n}`, path: join(outDir, n) })),
+    ...[setupName, PORTABLE_NAME, "README.md", NOTICES_NAME].map((n) => ({ name: `${assets.base}/${n}`, path: join(outDir, n) })),
     ...samples.map((f) => ({ name: `${assets.base}/${SAMPLE_DIR}/${f.name}`, path: samplePath(f.name) })),
   ];
   writeFileSync(zipPath, makeZip(entries.map((e) => ({ name: e.name, data: readFileSync(e.path), mtime: statSync(e.path).mtime }))));
