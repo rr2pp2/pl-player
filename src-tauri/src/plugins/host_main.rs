@@ -51,7 +51,7 @@ use super::limits::{
     CHAIN_MAX, CHAIN_SWAP_WAIT, CHILD_TICK_MS, LATENCY_NOTICE_DELAY, LINE_MAX, MAX_BLOCK_FRAMES, MAX_RATE, READ_BUF_KEEP,
     STATE_IDLE_SAVE,
 };
-use super::shm::{self, ChildRings};
+use super::shm::{self, ChildRings, FwdBlock};
 use super::supervisor::{EXIT_BAD_HANDLES, HOST_ARG};
 use super::vst3_host::{self, HostApp, Meta, Modules, Plugin, Vst3Effect, WM_RESTART};
 use super::win::{Borrowed, Owned};
@@ -280,13 +280,18 @@ impl Drop for MmClass {
 }
 
 /// 処理スレッド：行きの合図で起き、溜まっているブロックを並んだ順に処理して帰りに書く。
-/// 「切る」なら処理の前に切る。「捨てる」なら処理するが返さない。帰りがいっぱいなら返さない（本体は無音で埋める）
+/// 「切る」なら処理の前に切る。「捨てる」なら処理するが返さない。帰りがいっぱいなら返さない（本体は無音で埋める）。
+/// 強いリセットの門の問い合わせ（3.7）は、音を処理せずに切り、動かし直しが済んだら答える（待たない。答えを持っておき、
+/// 起こされるたびに見る。UI スレッドは済ませたら `wake_rt` で起こす）。並びに強いリセットがあるかを、変わるたびに共有メモリへ書く
 fn processing(mut rings: ChildRings, mut holder: ChainHolder, fwd: Borrowed, back: Borrowed, quit: Borrowed, wake: Borrowed, stats: &ProcStats) {
     let _mm = MmClass::enter();
     // メモリはここで確保して、輪の中では確保しない
     let mut l = vec![0.0f32; MAX_BLOCK_FRAMES];
     let mut r = vec![0.0f32; MAX_BLOCK_FRAMES];
     let handles = [quit.0, fwd.0, wake.0];
+    // 答えを持っている問い合わせ（新しい門の問い合わせが来たら、それに置き換える。前の門の答えは本体が世代で捨てる）
+    let mut asked: Option<FwdBlock> = None;
+    let mut strong = false;
     loop {
         if stats.hang.load(Ordering::Acquire) {
             unsafe { WaitForSingleObject(quit.0, INFINITE) };
@@ -295,6 +300,12 @@ fn processing(mut rings: ChildRings, mut holder: ChainHolder, fwd: Borrowed, bac
         // 鎖の入れ替えと、動かし直しの印（ブロックが来ていなくても進める）
         holder.poll();
         let mut wrote = false;
+        if let Some(a) = asked.filter(|_| !holder.restarting()) {
+            if rings.answer(&a) {
+                asked = None;
+                wrote = true;
+            }
+        }
         #[cfg(any(test, feature = "test-support"))]
         match stats.corrupt.swap(0, Ordering::AcqRel) {
             1 => {
@@ -308,6 +319,15 @@ fn processing(mut rings: ChildRings, mut holder: ChainHolder, fwd: Borrowed, bac
             _ => {}
         }
         while let Some(b) = rings.peek(&mut l, &mut r) {
+            if b.probe {
+                asked = Some(b);
+                if !holder.ask(b.cut) && rings.answer(&b) {
+                    asked = None;
+                    wrote = true;
+                }
+                rings.consume();
+                continue;
+            }
             let f = b.frames;
             let silent = holder.run(b.cut, b.generation, &mut l[..f], &mut r[..f]);
             stats.processed.fetch_add(1, Ordering::Relaxed);
@@ -328,6 +348,10 @@ fn processing(mut rings: ChildRings, mut holder: ChainHolder, fwd: Borrowed, bac
             unsafe {
                 let _ = SetEvent(back.0);
             }
+        }
+        if holder.strong_reset() != strong {
+            strong = !strong;
+            rings.set_strong(strong);
         }
         let w = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
         if w == WAIT_OBJECT_0 || w == WAIT_FAILED {
@@ -786,6 +810,8 @@ impl UiState {
                 p.sh.enabled.store(ok, Ordering::Release);
             }
         }
+        // 使っているかが変わると「強いリセットがある」（3.7）も変わりうる：処理スレッドを起こして、鳴っていない間も共有メモリへ書き直させる
+        vst3_host::wake_rt();
         total
     }
 
@@ -982,6 +1008,8 @@ impl UiState {
             Request::SetStrongReset { index, on } => match self.entries.get_mut(index as usize) {
                 Some(Entry::Loaded { p, .. }) => {
                     p.sh.strong_reset.store(on, Ordering::Release);
+                    // 処理スレッドが、並びに強いリセットがあるかを共有メモリへ書き直す（3.7。鳴っていない間も）
+                    vst3_host::wake_rt();
                     FromChild::Done { id }
                 }
                 Some(Entry::Missing { spec, .. }) => {

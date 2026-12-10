@@ -21,10 +21,11 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::Receiver;
+use pl_player_lib::audio::plugin_link::{BlockHead, PluginLink, PluginPort, WakeSource};
 use pl_player_lib::audio::plugin_testkit::{LaneRig, ThreadRig, GATE, SONG_FRAMES};
 use pl_player_lib::plugins::supervisor::{Child, ChildEvent, ReqError, StopReason, Supervisor};
 use pl_player_lib::plugins::wire::{b64_decode, b64_encode, FailReason, FromChild, PluginReport, PluginSpec, PluginStatus, Request, StateBlob};
@@ -178,12 +179,64 @@ fn assert_song(out: &[f32], from: usize, scale: f64, what: &str) {
 }
 
 fn lane(c: &Child, latency: u32, serial: u64, frames: usize) -> Vec<f32> {
-    let mut rig = LaneRig::new(Some(c.link(latency, serial).expect("ready")), 10_000.0);
+    lane_with(c.link(latency, serial).expect("ready"), frames)
+}
+
+fn lane_with(link: PluginLink, frames: usize) -> Vec<f32> {
+    let mut rig = LaneRig::new(Some(link), 10_000.0);
     assert!(rig.plugin_on());
     let out = rig.collect(frames, Duration::from_secs(30));
     assert!(out.len() >= frames * 2, "only {} frames came back", out.len() / 2);
     assert_eq!(rig.first_frame(), Some(GATE));
     out
+}
+
+/// 強いリセットの門（仕様 3.7）の見張り：問い合わせを送った時刻・答えが返った時刻・「動かし直しで無音」の帰りの数
+#[derive(Default, Debug)]
+struct Asks {
+    asked: Option<Instant>,
+    answered: Option<Instant>,
+    silent: u64,
+}
+
+/// 受け渡しの口を包み、強いリセットの門の問い合わせと答えを記録する（本物の口へそのまま渡す）
+struct Watched {
+    inner: Box<dyn PluginPort>,
+    seen: Arc<Mutex<Asks>>,
+}
+
+impl PluginPort for Watched {
+    fn send(&mut self, head: BlockHead, samples: &[f32]) -> bool {
+        let ok = self.inner.send(head, samples);
+        if ok && head.probe {
+            self.seen.lock().unwrap().asked.get_or_insert_with(Instant::now);
+        }
+        ok
+    }
+    fn recv(&mut self, out: &mut Vec<f32>) -> Option<BlockHead> {
+        let h = self.inner.recv(out)?;
+        let mut s = self.seen.lock().unwrap();
+        if h.probe {
+            s.answered.get_or_insert_with(Instant::now);
+        }
+        s.silent += h.silent as u64;
+        Some(h)
+    }
+    fn alive(&self) -> bool {
+        self.inner.alive()
+    }
+    fn wake_handle(&self) -> Option<WakeSource> {
+        self.inner.wake_handle()
+    }
+    fn strong_reset(&self) -> bool {
+        self.inner.strong_reset()
+    }
+}
+
+fn watched(c: &Child, latency: u32, serial: u64) -> (PluginLink, Arc<Mutex<Asks>>) {
+    let PluginLink { port, latency, rate, serial, generation } = c.link(latency, serial).expect("ready");
+    let seen = Arc::new(Mutex::new(Asks::default()));
+    (PluginLink { port: Box::new(Watched { inner: port, seen: seen.clone() }), latency, rate, serial, generation }, seen)
 }
 
 fn sound_through_the_child(rig: &mut ThreadRig, what: &str) {
@@ -426,10 +479,12 @@ fn latency_cap_passes_the_overflow_through() {
     drop(c);
 }
 
-/// 切る（3.7）：新しい門で響きが残らない。強いリセット：頭が無音になり、そのあと続きから鳴る
+/// 切る（3.7）：新しい門で響きが残らない。強いリセット（作者の決定 2026-12-10 の②）：門で子が動かし直しを終えるまで頭を送らずに
+/// 待つので、頭は欠けない（L 0・10・500ms）。子は動かし直しが済んでから答える（UI スレッドを 0.5 秒塞ぐと、答えもそれだけ遅れ、
+/// それでも頭は欠けない。この組み立てにはコールバックが無いので、待つのをやめる時は来ない）。強いリセットの無い並びは問わない
 #[test]
 #[ignore]
-fn cut_clears_the_echo_and_strong_reset_goes_silent_then_resumes() {
+fn cut_clears_the_echo_and_strong_reset_keeps_the_head() {
     let sup = Supervisor::with_exe(exe()).unwrap();
     let c = start(&sup);
     let ev = c.events();
@@ -445,15 +500,79 @@ fn cut_clears_the_echo_and_strong_reset_goes_silent_then_resumes() {
             assert!((l - z[i]).abs() < 1e-1, "run {serial}: frame {i}: {l} (want {})", z[i]);
         }
     }
-    // 強いリセット
+    // 強いリセットの無い並びは問わない
+    let (link, seen) = watched(&c, 0, 3);
+    lane_with(link, 2_400);
+    assert!(seen.lock().unwrap().asked.is_none(), "a chain without a strong reset must not ask");
+    // 強いリセット：答えを待ってから頭を送るので、頭から曲が鳴る（前は 20〜130ms ほど無音で始まった。9章の2）
     set(&c, 0, P_ECHO_GAIN, 0.0);
     done(&c, Request::SetStrongReset { index: 0, on: true });
-    let out = lane(&c, 0, 3, 9_600);
-    let k = (0..out.len() / 2).find(|&i| out[2 * i].abs() > 0.5).expect("it never resumed");
-    assert!(k > 0, "a strong reset must start with silence");
-    assert!(k < 9_600, "resumed too late ({k})");
-    assert_song(&out[..9_600 * 2], k, 1.0, "after the strong reset");
+    let mut serial = 4;
+    for ms in [0.0, 10.0, 500.0] {
+        let mut s = spec(A, Some(fx_state(1.0, ms, 0.0, 0.0, false)));
+        s.strong_reset = true;
+        let (latency, _) = load(&c, vec![s]);
+        serial += 1;
+        let (link, seen) = watched(&c, latency, serial);
+        let out = lane_with(link, 9_600);
+        assert_song(&out, 0, 1.0, &format!("the head after a strong reset (L {ms} ms)"));
+        let s = seen.lock().unwrap();
+        assert!(s.asked.is_some() && s.answered.is_some(), "L {ms} ms: {s:?}");
+        assert_eq!(s.silent, 0, "L {ms} ms: no silent returns once the head waits for the restart");
+    }
+    // UI スレッドを 0.5 秒塞ぐ：子は動かし直しが済むまで答えず、そのあいだ頭を送らない
+    set(&c, 0, P_BLOCK_UI, 0.005);
+    std::thread::sleep(Duration::from_millis(100));
+    serial += 1;
+    let (link, seen) = watched(&c, frames_of(500.0), serial);
+    let out = lane_with(link, 9_600);
+    assert_song(&out, 0, 1.0, "the head after a strong reset with the UI thread blocked");
+    let s = seen.lock().unwrap();
+    let waited = s.answered.expect("answered").duration_since(s.asked.expect("asked"));
+    assert!(waited >= Duration::from_millis(200), "the answer must wait for the UI thread ({waited:?})");
+    assert_eq!(s.silent, 0);
+    drop(s);
     assert!(!ev.try_iter().any(|e| matches!(e, ChildEvent::NotResponding(true))));
+    drop(c);
+}
+
+/// 「強いリセットがある」（3.7・3.13）は、L の上限（3.6）でそのプラグインが外れた・戻ったときも、音を送っていない間に書き直される
+/// （検査1回目の指摘2。外れた・戻ったのを処理スレッドが知るのは、起こされたときだけだった）
+#[test]
+#[ignore]
+fn strong_reset_hint_follows_the_latency_cap_while_silent() {
+    let sup = Supervisor::with_exe(exe()).unwrap();
+    let c = start(&sup);
+    let ev = c.events();
+    let mut strong = spec(A, Some(fx_state(1.0, 50.0, 0.0, 0.0, false)));
+    strong.strong_reset = true;
+    let (latency, _) = load(&c, vec![spec(A, Some(fx_state(1.0, 400.0, 0.0, 0.0, false))), strong]);
+    assert_eq!(latency, frames_of(450.0));
+    let link = c.link(latency, 1).expect("ready");
+    let hint = |want: bool, what: &str| {
+        let end = Instant::now() + Duration::from_secs(2);
+        while link.port.strong_reset() != want {
+            assert!(Instant::now() < end, "{what}: the hint stayed {}", !want);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    hint(true, "loaded");
+    // 前のプラグインの L を 480ms に：合わせて 530ms で上限（500ms）を超え、強いリセットのプラグインが外れる
+    let _ = ev.try_iter().count();
+    set(&c, 0, P_LATENCY, 480.0 / 600.0);
+    match wait_event(&ev, Duration::from_secs(5), |e| matches!(e, ChildEvent::ChainChanged { .. })) {
+        ChildEvent::ChainChanged { latency, .. } => assert_eq!(latency, frames_of(480.0)),
+        _ => unreachable!(),
+    }
+    hint(false, "dropped by the latency cap");
+    // 戻すと、また入る
+    set(&c, 0, P_LATENCY, 400.0 / 600.0);
+    match wait_event(&ev, Duration::from_secs(5), |e| matches!(e, ChildEvent::ChainChanged { .. })) {
+        ChildEvent::ChainChanged { latency, .. } => assert_eq!(latency, frames_of(450.0)),
+        _ => unreachable!(),
+    }
+    hint(true, "back under the latency cap");
+    drop(link);
     drop(c);
 }
 
@@ -923,7 +1042,8 @@ fn blocked_ui_thread_does_not_stop_sound() {
         sound_through_the_child(&mut rig, "blocked forever");
         set(&c, 0, P_BLOCK_UI, 1.0);
         std::thread::sleep(Duration::from_millis(200));
-        // 新しい門（切る）で強いリセット：UI スレッドが済ませないので無音が続く
+        // 新しい門（切る）で強いリセット：UI スレッドが済ませないので答えが来ない。Lane はコールバックが門に近づいたら待つのをやめて
+        // 送り（3.7）、頭から無音の帰りが続く（穴にはならない。9 秒までは穴を許さない）。1 秒・10 秒は今までどおり
         drop(rig);
         let mut rig = ThreadRig::new(Some(c.link(latency, 2).expect("ready")));
         let t0 = Instant::now();
@@ -965,6 +1085,49 @@ fn blocked_ui_thread_does_not_stop_sound() {
         }
         assert!(rig.running() && !rig.plugin_attached() && frames > 0, "playback did not continue");
     }
+}
+
+/// 強いリセットの門で子が間に合わない（UI スレッドを 0.5 秒塞ぐ。3.7）：Lane はコールバックが門のフレームを読む前に待つのをやめて
+/// 送るので、頭は「動かし直しで無音」の帰りで埋まり、音の穴は出ない（`ThreadRig` は穴を許さない）。塞ぎが明けて動かし直しが済んだら
+/// 鳴り始める。1 秒に届かないので「応答していません」は出ない。遅れて届いた答えは捨てる
+#[test]
+#[ignore]
+fn strong_reset_that_misses_the_gate_fills_the_head_with_silence() {
+    let sup = Supervisor::with_exe(exe()).unwrap();
+    let c = start(&sup);
+    let ev = c.events();
+    let mut s = spec(A, Some(fx_state(1.0, 10.0, 0.0, 0.0, false)));
+    s.strong_reset = true;
+    let (latency, _) = load(&c, vec![s]);
+    set(&c, 0, P_BLOCK_UI, 0.005);
+    // 塞ぐのはタイマー（WM_TIMER は後回しのメッセージ）なので、始まるまで少し待つ
+    std::thread::sleep(Duration::from_millis(100));
+    let (link, seen) = watched(&c, latency, 1);
+    let mut rig = ThreadRig::new(Some(link));
+    let t0 = Instant::now();
+    let mut loud_at = None;
+    while loud_at.is_none() {
+        assert!(t0.elapsed() < Duration::from_secs(5), "it never resumed after the UI thread was free");
+        if rig.step().iter().any(|v| v.abs() > 1e-4) {
+            loud_at = Some(t0.elapsed());
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let loud_at = loud_at.unwrap();
+    assert!(loud_at >= Duration::from_millis(200), "the sound came back before the UI thread was free ({loud_at:?})");
+    // 鳴り始めたあとも穴は出ない
+    for _ in 0..30 {
+        rig.step();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let s = seen.lock().unwrap();
+    assert!(s.asked.is_some(), "the gate must ask");
+    assert!(s.silent > 0, "the head must be filled with silent returns while the child restarts");
+    assert!(rig.plugin_attached() && rig.running());
+    assert!(!ev.try_iter().any(|e| matches!(e, ChildEvent::NotResponding(true))));
+    drop(s);
+    drop(rig);
+    drop(c);
 }
 
 /// プラグインが標準出力・標準エラーに書き続けても、制御と音は壊れない。
@@ -3051,4 +3214,336 @@ mod s8_log {
         fn enter(&self, _: &Id) {}
         fn exit(&self, _: &Id) {}
     }
+}
+
+/// 開発台帳の B15 の実機の記録（2026-12-10。検査1回目の指摘 1〜3 を決めるため。**手で走らせる。環境変数を入れたときだけ動き、
+/// 入れなければ何もせずに通る**）。本物の音声スレッド（`AudioEngine`）に出力を2つ開かせ、**0 だけの曲（無音の WAV）を音量 0 で**
+/// 流す（音は出ない。プラグインは使わない）。そのあいだ、音声スレッドが取り込んだコールバックの時刻の記録を出力ごとにそのまま写し
+/// （`audio::sync::tap`）、受け渡しの深さ（`audio::sync::tuning::TIMING_PIPE_WINDOW_MS` の説明：書いた長さ ＋ playback − callback）・
+/// コールバックの間隔・書いた長さを記録する。音声スレッドのログ（知らせの跳びと、その分け方・深さだけの動き・入り直しとその理由）は
+/// `engine.log` に書く。要約（`summary.txt`）には、出力ごとに、深さの揺れ（中央値・揺れ＝中央値からの離れの中央値×1.4826・
+/// 99%・最大）、1 秒の窓の揺れの分布（`TIMING_PIPE_SPREAD_MAX_MS` と比べる）、跳びが無いのに 100ms の深さの中央値が前の 1 秒から
+/// 動いた大きさ（`TIMING_JUMP_MS` と比べる）、コールバックの間隔と書いた長さの分布、ログの数え（跳び・深さだけの動き・入り直し）を出す。
+/// cpal 0.18.2 の WASAPI の出力は Xrun を知らせない（`host\wasapi\stream.rs` で Xrun を出すのは入力だけ）ので、出力の途切れは
+/// コールバックの間隔の外れで見る。
+///
+/// - `PL_DEPTH_DEVICES`：`出力1|出力2`。それぞれ `default`（Windows の既定）か名前の一部（1つに決まるとき）
+/// - `PL_DEPTH_SECONDS`：記録する長さ（秒。既定 300。10〜3600）
+/// - `PL_DEPTH_OUT`：記録を置く親のフォルダ。既定は一時フォルダの `pl-player-depth`。この下に `run-<秒>` を作る。
+///   デバイスの名前が入るので、リポジトリの中は断る
+///
+/// ```text
+/// $env:PL_DEPTH_DEVICES = "default|CABLE Input"
+/// cargo test --offline --features test-support --test plugin_vst3 -- --ignored --exact depth_record_in_silence_on_two_outputs --nocapture
+/// ```
+#[test]
+#[ignore]
+fn depth_record_in_silence_on_two_outputs() {
+    use pl_player_lib::audio::devices::{list_output_devices, DeviceInfo};
+    use pl_player_lib::audio::sync::{qpc_now_ns, tap};
+    use pl_player_lib::audio::{AudioEngine, Command as Cmd, Event, OutputSpec};
+    use std::fmt::Write as _;
+    let Ok(want) = std::env::var("PL_DEPTH_DEVICES") else {
+        eprintln!("skipped: set PL_DEPTH_DEVICES to run");
+        return;
+    };
+    // 何かを作る・開く前に、環境変数を全部確かめる
+    let secs: u64 = match std::env::var("PL_DEPTH_SECONDS") {
+        Ok(v) => v.trim().parse().unwrap_or_else(|_| panic!("PL_DEPTH_SECONDS は秒の整数：{v:?}")),
+        Err(_) => 300,
+    };
+    assert!((10..=3600).contains(&secs), "PL_DEPTH_SECONDS は 10〜3600：{secs}");
+    let base = match std::env::var_os("PL_DEPTH_OUT") {
+        Some(v) => {
+            assert!(!v.is_empty(), "PL_DEPTH_OUT が空");
+            PathBuf::from(v)
+        }
+        None => std::env::temp_dir().join("pl-player-depth"),
+    };
+    let (b, r) = (real_parts(&base), real_parts(Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap()));
+    assert!(!(b.len() >= r.len() && b[..r.len()] == r[..]), "記録のフォルダがリポジトリの中（デバイスの名前が入る）：{}", base.display());
+    let list = list_output_devices();
+    let pick = |s: &str| -> DeviceInfo {
+        let s = s.trim();
+        let hits: Vec<&DeviceInfo> = if s.eq_ignore_ascii_case("default") {
+            list.iter().filter(|d| d.is_default).collect()
+        } else {
+            list.iter().filter(|d| d.name.contains(s)).collect()
+        };
+        match hits.as_slice() {
+            [d] => (*d).clone(),
+            _ => panic!("{s:?} に合う出力が1つに決まらない（{} 個）。出力：{:?}", hits.len(), list.iter().map(|d| &d.name).collect::<Vec<_>>()),
+        }
+    };
+    let parts: Vec<&str> = want.split('|').collect();
+    assert_eq!(parts.len(), 2, "PL_DEPTH_DEVICES は「出力1|出力2」");
+    let devs = [pick(parts[0]), pick(parts[1])];
+    assert_ne!(devs[0].id, devs[1].id, "2つの出力が同じデバイス");
+
+    let dir = make_run_dir(&base);
+    // 0 だけの曲（モノラル 16bit・48kHz。記録の長さ ＋ 30 秒）
+    let wav = dir.join("silence.wav");
+    {
+        let frames = (secs + 30) as usize * RATE as usize;
+        let data_len = (frames * 2) as u32;
+        let mut h = Vec::with_capacity(44);
+        h.extend_from_slice(b"RIFF");
+        h.extend_from_slice(&(36 + data_len).to_le_bytes());
+        h.extend_from_slice(b"WAVEfmt ");
+        h.extend_from_slice(&16u32.to_le_bytes());
+        h.extend_from_slice(&1u16.to_le_bytes());
+        h.extend_from_slice(&1u16.to_le_bytes());
+        h.extend_from_slice(&RATE.to_le_bytes());
+        h.extend_from_slice(&(RATE * 2).to_le_bytes());
+        h.extend_from_slice(&2u16.to_le_bytes());
+        h.extend_from_slice(&16u16.to_le_bytes());
+        h.extend_from_slice(b"data");
+        h.extend_from_slice(&data_len.to_le_bytes());
+        let mut f = std::io::BufWriter::new(std::fs::File::create(&wav).unwrap());
+        std::io::Write::write_all(&mut f, &h).unwrap();
+        let zeros = vec![0u8; 1 << 16];
+        let mut left = data_len as usize;
+        while left > 0 {
+            let n = left.min(zeros.len());
+            std::io::Write::write_all(&mut f, &zeros[..n]).unwrap();
+            left -= n;
+        }
+    }
+    let logs = s8_log::install();
+    let _ = logs.take();
+    let rx = tap::install();
+
+    let out = |d: &DeviceInfo| Some(OutputSpec { device_id: Some(d.id.clone()), on: true, delay_ms: 0 });
+    // 音量 0（曲も 0 だけ）
+    let eng = AudioEngine::start([out(&devs[0]), out(&devs[1]), None], [0.0, 0.0, 0.0]);
+    let ev = eng.events();
+    eng.send(Cmd::Load { path: wav.clone(), start_ms: 0, play: true, token: 1 });
+    // 出力ごとの記録（serial, frames_before, callback, playback）と、名前の分からない記録の数
+    let mut recs: [Vec<(u64, u64, u64, u64)>; 2] = [vec![], vec![]];
+    let mut rates = [0u32; 2];
+    let mut other = 0u64;
+    let mut marks: Vec<(u64, String)> = vec![];
+    let t_start = qpc_now_ns();
+    let end = Instant::now() + Duration::from_secs(secs);
+    while Instant::now() < end {
+        match ev.recv_timeout(Duration::from_millis(20)) {
+            Ok(Event::OutputOpened { slot, rate }) => marks.push((qpc_now_ns(), format!("output {slot} opened ({rate} Hz)"))),
+            Ok(Event::Output { slot, status, .. }) => marks.push((qpc_now_ns(), format!("output {slot} status {status:?}"))),
+            Ok(Event::SyncUnavailable) => marks.push((qpc_now_ns(), "sync unavailable".into())),
+            Ok(Event::OutputsAllLost) => marks.push((qpc_now_ns(), "all outputs lost".into())),
+            Ok(Event::Ended { .. }) => marks.push((qpc_now_ns(), "song ended".into())),
+            Ok(Event::Error { error, .. }) => marks.push((qpc_now_ns(), format!("error {error:?}"))),
+            _ => {}
+        }
+        while let Ok(t) = rx.try_recv() {
+            match devs.iter().position(|d| d.name == t.name) {
+                Some(k) => {
+                    rates[k] = t.rate;
+                    recs[k].push((t.serial, t.frames_before, t.callback_ns, t.playback_ns));
+                }
+                None => other += 1,
+            }
+        }
+    }
+    eng.send(Cmd::Stop);
+    std::thread::sleep(Duration::from_millis(300));
+    drop(eng);
+    std::thread::sleep(Duration::from_millis(300));
+    tap::remove();
+    let lines = logs.take();
+    let _ = std::fs::remove_file(&wav);
+
+    // 記録を書く
+    let mut log = String::new();
+    for l in &lines {
+        let _ = writeln!(log, "{:.3}\t{}\t{}\t{}", (l.ns as f64 - t_start as f64) / 1e9, l.level, l.target, l.msg);
+    }
+    for (ns, m) in &marks {
+        let _ = writeln!(log, "{:.3}\tEVENT\t-\t{m}", (*ns as f64 - t_start as f64) / 1e9);
+    }
+    std::fs::write(dir.join("engine.log"), log).unwrap();
+    let mut sum = String::new();
+    let _ = writeln!(sum, "記録 {secs} 秒・名前の分からない記録 {other} 件");
+    let names = [devs[0].name.clone(), devs[1].name.clone()];
+    let (text, tsvs) = depth_summary(&recs, rates, &names, &lines, t_start);
+    sum.push_str(&text);
+    for (k, tsv) in tsvs.iter().enumerate() {
+        std::fs::write(dir.join(format!("timing-{k}.tsv")), tsv).unwrap();
+    }
+    let _ = writeln!(sum, "\nほかのログ・出来事は engine.log");
+    std::fs::write(dir.join("summary.txt"), &sum).unwrap();
+    println!("{sum}\n記録：{}", dir.display());
+    assert!(recs.iter().all(|v| v.len() > 100), "記録がほとんど取れていない（出力が開かなかった？）：{}", dir.display());
+}
+
+/// `depth_record_in_silence_on_two_outputs` の要約と、出力ごとの記録の表（TSV）を作る（デバイスは開かない）。
+/// `recs[k]` は出力 k の記録（serial, frames_before, callback ns, playback ns）を届いた順に、`lines` は音声スレッドのログ
+fn depth_summary(
+    recs: &[Vec<(u64, u64, u64, u64)>; 2],
+    rates: [u32; 2],
+    names: &[String; 2],
+    lines: &[s8_log::Line],
+    t_start: u64,
+) -> (String, Vec<String>) {
+    use pl_player_lib::audio::sync::tuning;
+    use std::fmt::Write as _;
+    let pick_q = |v: &[f64], q: f64| if v.is_empty() { f64::NAN } else { v[((v.len() - 1) as f64 * q).round() as usize] };
+    let med = |v: &[f64]| {
+        let mut s = v.to_vec();
+        s.sort_by(f64::total_cmp);
+        pick_q(&s, 0.5)
+    };
+    let spread = |v: &[f64]| {
+        let m = med(v);
+        1.4826 * med(&v.iter().map(|x| (x - m).abs()).collect::<Vec<_>>())
+    };
+    let mut sum = String::new();
+    let mut tsvs = vec![];
+    let _ = writeln!(
+        sum,
+        "比べる値：TIMING_PIPE_SPREAD_MAX_MS {}・TIMING_JUMP_MS {}・TIMING_JUMP_HOLD_MS {}・TIMING_PIPE_WINDOW_MS {}・TIMING_PIPE_MIN {}",
+        tuning::TIMING_PIPE_SPREAD_MAX_MS,
+        tuning::TIMING_JUMP_MS,
+        tuning::TIMING_JUMP_HOLD_MS,
+        tuning::TIMING_PIPE_WINDOW_MS,
+        tuning::TIMING_PIPE_MIN
+    );
+    for k in 0..2 {
+        let rate = rates[k].max(1) as f64;
+        let v = &recs[k];
+        // 深さ（ms）・間隔（ms）・書いた長さ（フレーム）：次の記録が同じストリームのものだけ
+        let mut rows: Vec<(f64, f64, f64, u64)> = vec![]; // (callback の秒, 深さ ms, 間隔 ms, 書いた長さ)
+        let mut tsv = String::from("i\tserial\tframes_before\tcallback_ns\tplayback_ns\tframes\tinterval_ms\tdepth_ms\n");
+        for (i, w) in v.windows(2).enumerate() {
+            let (a, b) = (w[0], w[1]);
+            if a.0 != b.0 || b.1 <= a.1 {
+                continue;
+            }
+            let n = b.1 - a.1;
+            let depth = n as f64 * 1000.0 / rate + (a.3 as f64 - a.2 as f64) / 1e6;
+            let gap = (b.2 as f64 - a.2 as f64) / 1e6;
+            let _ = writeln!(tsv, "{i}\t{}\t{}\t{}\t{}\t{n}\t{gap:.4}\t{depth:.4}", a.0, a.1, a.2, a.3);
+            rows.push(((a.2 as f64 - t_start as f64) / 1e9, depth, gap, n));
+        }
+        tsvs.push(tsv);
+        let _ = writeln!(sum, "\n== 出力 {k}：{}（{} Hz）。記録 {} 回・ストリーム {} 本", names[k], rates[k], v.len(), {
+            let mut s: Vec<u64> = v.iter().map(|r| r.0).collect();
+            s.dedup();
+            s.len()
+        });
+        if rows.len() < 20 {
+            let _ = writeln!(sum, "記録が少なすぎる");
+            continue;
+        }
+        let mut d: Vec<f64> = rows.iter().map(|r| r.1).collect();
+        let m = med(&d);
+        let mut dev: Vec<f64> = d.iter().map(|x| (x - m).abs()).collect();
+        dev.sort_by(f64::total_cmp);
+        d.sort_by(f64::total_cmp);
+        let _ = writeln!(
+            sum,
+            "深さ（ms）：中央値 {m:.3}・揺れ {:.3}・中央値からの離れ 99% {:.3}・最大 {:.3}・最小の深さ {:.3}・最大の深さ {:.3}",
+            spread(&rows.iter().map(|r| r.1).collect::<Vec<_>>()),
+            pick_q(&dev, 0.99),
+            dev[dev.len() - 1],
+            d[0],
+            d[d.len() - 1]
+        );
+        // 1 秒の窓（100ms ずつずらす）の揺れと、その直後 100ms の深さの中央値の動き（跳びが無くても出る動き）
+        let (mut spreads, mut moves) = (vec![], vec![]);
+        let t_end = rows[rows.len() - 1].0;
+        let mut t0 = rows[0].0 + 1.0;
+        while t0 + 0.1 <= t_end {
+            let at = |t: f64| rows.partition_point(|r| r.0 < t);
+            let pre: Vec<f64> = rows[at(t0 - 1.0)..at(t0)].iter().map(|r| r.1).collect();
+            let post: Vec<f64> = rows[at(t0)..at(t0 + 0.1)].iter().map(|r| r.1).collect();
+            if pre.len() >= tuning::TIMING_PIPE_MIN && post.len() >= tuning::TIMING_PIPE_MIN {
+                spreads.push(spread(&pre).max(spread(&post)));
+                moves.push((med(&post) - med(&pre)).abs());
+            }
+            t0 += 0.1;
+        }
+        spreads.sort_by(f64::total_cmp);
+        moves.sort_by(f64::total_cmp);
+        let over = spreads.iter().filter(|&&s| s > tuning::TIMING_PIPE_SPREAD_MAX_MS).count();
+        let big = moves.iter().filter(|&&s| s >= tuning::TIMING_JUMP_MS).count();
+        let _ = writeln!(
+            sum,
+            "1 秒の窓の揺れ（ms。前と後の大きいほう）：中央値 {:.3}・99% {:.3}・最大 {:.3}・SPREAD_MAX を超えた窓 {over}/{}",
+            pick_q(&spreads, 0.5),
+            pick_q(&spreads, 0.99),
+            spreads.last().copied().unwrap_or(f64::NAN),
+            spreads.len()
+        );
+        let _ = writeln!(
+            sum,
+            "100ms の深さの中央値の、前の 1 秒からの動き（ms）：中央値 {:.3}・99% {:.3}・最大 {:.3}・JUMP_MS 以上 {big}/{}",
+            pick_q(&moves, 0.5),
+            pick_q(&moves, 0.99),
+            moves.last().copied().unwrap_or(f64::NAN),
+            moves.len()
+        );
+        let mut gaps: Vec<f64> = rows.iter().map(|r| r.2).collect();
+        gaps.sort_by(f64::total_cmp);
+        let gm = pick_q(&gaps, 0.5);
+        let _ = writeln!(
+            sum,
+            "コールバックの間隔（ms）：最小 {:.3}・1% {:.3}・中央値 {gm:.3}・99% {:.3}・最大 {:.3}・中央値の 1.5 倍を超えた回 {}",
+            gaps[0],
+            pick_q(&gaps, 0.01),
+            pick_q(&gaps, 0.99),
+            gaps[gaps.len() - 1],
+            gaps.iter().filter(|&&g| g > 1.5 * gm).count()
+        );
+        let mut ns: Vec<f64> = rows.iter().map(|r| r.3 as f64).collect();
+        ns.sort_by(f64::total_cmp);
+        let _ = writeln!(sum, "書いた長さ（フレーム）：最小 {}・中央値 {}・最大 {}", ns[0], pick_q(&ns, 0.5), ns[ns.len() - 1]);
+        let mine: Vec<&s8_log::Line> = lines.iter().filter(|l| l.msg.starts_with(&format!("output {k}:"))).collect();
+        let count = |p: &str| mine.iter().filter(|l| l.msg.contains(p)).count();
+        let _ = writeln!(
+            sum,
+            "ログ：知らせの跳び {}・深さだけの動き {}・入り直し {}（理由はログの括弧の中）",
+            count("timing report jumped"),
+            count("buffer depth moved by"),
+            count("re-entering")
+        );
+        for l in mine.iter().filter(|l| l.msg.contains("timing report jumped") || l.msg.contains("buffer depth moved by")) {
+            let _ = writeln!(sum, "  {:.3} s  {}", (l.ns as f64 - t_start as f64) / 1e9, l.msg);
+        }
+    }
+    (sum, tsvs)
+}
+
+/// `depth_summary` の確かめ（作った記録。デバイスは開かない）：10ms おきの記録で、深さが 20.5ms のまま揺れが ±0.4ms・
+/// 間隔が 1 回だけ 30ms に延び、途中で開き直した（serial が替わり、フレームの番号が 0 に戻る）。要約が落ちずに出て、
+/// 中央値・揺れ・間隔の外れ・ストリームの本数・ログの数えが合う
+#[test]
+#[ignore]
+fn depth_summary_reads_made_up_records() {
+    let mut v = vec![];
+    let mut t = 1_000_000_000u64;
+    let mut serial = 1;
+    let mut fb = 0u64;
+    for i in 0..6000u64 {
+        if i == 3000 {
+            serial = 2;
+            fb = 0;
+        }
+        let wobble = [0.0, 400_000.0, -400_000.0, 200_000.0][(i % 4) as usize];
+        let cb = t;
+        let pb = (t as f64 + 10.5e6 + wobble) as u64;
+        v.push((serial, fb, cb, pb));
+        fb += 480;
+        t += if i == 1500 { 30_000_000 } else { 10_000_000 };
+    }
+    let recs = [v.clone(), v];
+    let line = |msg: &str| s8_log::Line { ns: 2_000_000_000, level: tracing::Level::INFO, target: "pl_player_lib::audio::thread".into(), msg: msg.into() };
+    let lines = vec![line("output 1: timing report jumped by +8.0 ms; shifted the fit by +8.0 ms (buffer depth moved +0.1 ms, depth spread 0.30 ms, report only +0.0 ms)"), line("output 1: off by 22.0 ms; re-entering (x)")];
+    let (text, tsvs) = depth_summary(&recs, [48_000, 48_000], &["a".into(), "b".into()], &lines, 1_000_000_000);
+    println!("{text}");
+    assert_eq!(tsvs.len(), 2);
+    assert!(text.contains("深さ（ms）：中央値 20.5"), "{text}");
+    assert!(text.contains("ストリーム 2 本"), "{text}");
+    assert!(text.contains("中央値の 1.5 倍を超えた回 1"), "{text}");
+    assert!(text.contains("知らせの跳び 1・深さだけの動き 0・入り直し 1"), "{text}");
 }

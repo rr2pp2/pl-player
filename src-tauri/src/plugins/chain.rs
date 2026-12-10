@@ -27,6 +27,10 @@ pub trait Effect: Send {
     }
     /// ブロックが無いときに起こされた（動かし直しの頼みを進める。3.13）
     fn poll(&mut self) {}
+    /// 切ると動かし直す（強いリセット。3.7）。使っていない（外した・断った）ものは偽
+    fn strong_reset(&self) -> bool {
+        false
+    }
 }
 
 /// 並び全体
@@ -81,6 +85,10 @@ impl Chain {
         for e in self.effects.iter_mut() {
             e.poll();
         }
+    }
+
+    fn strong_reset(&self) -> bool {
+        self.effects.iter().any(|e| e.strong_reset())
     }
 }
 
@@ -166,6 +174,26 @@ impl ChainHolder {
     pub fn poll(&mut self) {
         self.update();
         self.current.poll();
+    }
+
+    /// 強いリセットの門の問い合わせ（3.7）：届いた鎖に入れ替え、`cut` なら切る（音は処理しない）。
+    /// 返り値は、まだ動かし直し中か（偽ならすぐ答えてよい）
+    pub fn ask(&mut self, cut: bool) -> bool {
+        self.update();
+        if cut {
+            self.current.cut();
+        }
+        self.current.restarting()
+    }
+
+    /// 並びのどれかを動かし直し中で、出口を無音にしている（3.13）
+    pub fn restarting(&self) -> bool {
+        self.current.restarting()
+    }
+
+    /// 並びに、切ると動かし直すもの（強いリセット）がある（3.7。本体へ共有メモリで知らせる）
+    pub fn strong_reset(&self) -> bool {
+        self.current.strong_reset()
     }
 
     pub fn len(&self) -> usize {
@@ -306,6 +334,60 @@ mod tests {
             holder.run(false, g, &mut l, &mut r);
         }
         assert_eq!(*seen.lock().unwrap(), vec![0, 10, 20, 0, 10]);
+    }
+
+    /// 強いリセットの門の問い合わせ（3.7）：切っても音は処理しない。動かし直しが済むまで「動かし直し中」。
+    /// 強いリセットの有無は、使っているものだけで見る
+    #[test]
+    fn ask_cuts_without_processing_and_reports_restarts() {
+        use std::sync::atomic::AtomicBool;
+        struct Strong {
+            on: bool,
+            busy: Arc<AtomicBool>,
+            cuts: Arc<AtomicU64>,
+            processed: Arc<AtomicU64>,
+        }
+        impl Effect for Strong {
+            fn latency(&self) -> u32 {
+                0
+            }
+            fn cut(&mut self) {
+                self.cuts.fetch_add(1, Ordering::Relaxed);
+                if self.on {
+                    self.busy.store(true, Ordering::Release);
+                }
+            }
+            fn process(&mut self, _l: &mut [f32], _r: &mut [f32], _time: i64) {
+                self.processed.fetch_add(1, Ordering::Relaxed);
+            }
+            fn restarting(&self) -> bool {
+                self.busy.load(Ordering::Acquire)
+            }
+            fn strong_reset(&self) -> bool {
+                self.on
+            }
+        }
+        let busy = Arc::new(AtomicBool::new(false));
+        let cuts = Arc::new(AtomicU64::new(0));
+        let processed = Arc::new(AtomicU64::new(0));
+        let make = |on: bool| Strong { on, busy: busy.clone(), cuts: cuts.clone(), processed: processed.clone() };
+        let (mut feed, mut holder) = chain_pair();
+        assert!(!holder.strong_reset());
+        assert!(feed.give(Chain::new(vec![Box::new(TestEcho::new(0, 0, 0.0)), Box::new(make(true))])).is_ok());
+        // 鎖を受け取る前でも、問い合わせのときに入れ替える
+        assert!(holder.ask(true), "a strong reset is restarting right after the cut");
+        assert!(feed.taken() && holder.strong_reset() && holder.restarting());
+        assert_eq!((cuts.load(Ordering::Relaxed), processed.load(Ordering::Relaxed)), (1, 0));
+        // UI スレッドが済ませた
+        busy.store(false, Ordering::Release);
+        assert!(!holder.restarting());
+        // 切らない問い合わせは何もしない
+        assert!(!holder.ask(false));
+        assert_eq!(cuts.load(Ordering::Relaxed), 1);
+        // 強いリセットの無い並び
+        assert!(feed.give(Chain::new(vec![Box::new(make(false))])).is_ok());
+        assert!(!holder.ask(true));
+        assert!(!holder.strong_reset());
     }
 
     /// 処理スレッドが受け取らない間は、待ち行列の長さまでしか渡せない

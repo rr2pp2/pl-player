@@ -1,6 +1,6 @@
 [package]
 name = "pl-player"
-version = "3.17.0"
+version = "3.18.0"
 description = "PL Player - local music player"
 license = "MIT"
 edition = "2021"
@@ -33,6 +33,11 @@ required-features = ["test-support"]
 # （どれも #[ignore]。デバイスは開かない・音は鳴らさない。プラグインの画面とダイアログの窓は短く出る）
 [[test]]
 name = "plugin_vst3"
+required-features = ["test-support"]
+
+# プラグイン（VST3）の仕様 9章の2・3 の計測（手で走らせる。#[ignore] で、PL_MEASURE9 を入れたときだけ動く。デバイスは開かない・音は鳴らさない）
+[[test]]
+name = "plugin_measure"
 required-features = ["test-support"]
 
 [build-dependencies]

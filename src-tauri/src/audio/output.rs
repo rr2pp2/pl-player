@@ -186,6 +186,22 @@ struct StreamShared {
     acked: AtomicU64,
     /// この世代の輪の最初のサンプルを鳴らすフレーム番号。`NO_BASE` なら何も鳴らさない
     base: AtomicU64,
+    /// コールバックが次に読み始めるフレーム（出力のフレーム番号）と、最後のコールバックの長さ（フレーム。0 はまだ来ていない）。
+    /// コールバックは書くだけ。音声スレッドが、強いリセットの門でいつまで待てるかを見る（プラグインの仕様 3.7）
+    read_next: AtomicU64,
+    read_len: AtomicU64,
+}
+
+impl StreamShared {
+    fn new() -> Self {
+        Self {
+            gen: AtomicU64::new(0),
+            acked: AtomicU64::new(0),
+            base: AtomicU64::new(NO_BASE),
+            read_next: AtomicU64::new(0),
+            read_len: AtomicU64::new(0),
+        }
+    }
 }
 
 const NO_BASE: u64 = u64::MAX;
@@ -282,7 +298,7 @@ impl OutputStream {
         let capacity = (rate as usize / 2).max(4096) * channels;
         let (producer, consumer) = RingBuffer::<f32>::new(capacity);
         let (timing_tx, timing_rx) = RingBuffer::<Timing>::new(1024);
-        let shared = Arc::new(StreamShared { gen: AtomicU64::new(0), acked: AtomicU64::new(0), base: AtomicU64::new(NO_BASE) });
+        let shared = Arc::new(StreamShared::new());
         let p = CallbackParts {
             channels,
             fade_frames: (rate as u64 * tuning::FADE_IN_MS as u64 / 1000).max(1),
@@ -364,6 +380,22 @@ impl OutputStream {
         self.shared.base.store(k, Ordering::Release);
     }
 
+    /// コールバックが門のフレーム `k` に近づいた：次のコールバックが読み始めるフレーム＋その長さ＋`margin` が `k` に届いた
+    /// （そろそろ `k` を読む）。コールバックがまだ一度も来ていなければ false（プラグインの仕様 3.7 の強いリセットの門）
+    pub fn callback_near(&self, k: u64, margin: u64) -> bool {
+        let next = self.shared.read_next.load(Ordering::Acquire);
+        let len = self.shared.read_len.load(Ordering::Relaxed);
+        len > 0 && next.saturating_add(len).saturating_add(margin) >= k
+    }
+
+    /// 次のコールバックが読み始めるフレーム＋その長さ（コールバックがまだ一度も来ていなければ None）。強いリセットの門で、
+    /// デバイスがどれだけ先を読むかを見るため（プラグインの仕様 3.7。`Lane::note_reach`）
+    pub fn callback_reach(&self) -> Option<u64> {
+        let next = self.shared.read_next.load(Ordering::Acquire);
+        let len = self.shared.read_len.load(Ordering::Relaxed);
+        (len > 0).then(|| next.saturating_add(len))
+    }
+
     /// コールバックの時刻の記録を取り出す
     pub fn drain_timing(&mut self, mut f: impl FnMut(Timing)) {
         while let Ok(t) = self.timing.pop() {
@@ -385,7 +417,7 @@ impl OutputStream {
         let capacity = (rate as usize / 2).max(4096) * channels;
         let (producer, consumer) = RingBuffer::<f32>::new(capacity);
         let (timing_tx, timing_rx) = RingBuffer::<Timing>::new(4096);
-        let shared = Arc::new(StreamShared { gen: AtomicU64::new(0), acked: AtomicU64::new(0), base: AtomicU64::new(NO_BASE) });
+        let shared = Arc::new(StreamShared::new());
         let s = Self {
             stream: None,
             producer,
@@ -589,6 +621,9 @@ impl Renderer {
         let ch = self.channels.max(1);
         let p = self.frames_total;
         self.frames_total += n as u64;
+        // 次に読み始めるフレームと、この回の長さを知らせる（原子変数に書くだけ。プラグインの仕様 3.7 の強いリセットの門）
+        shared.read_len.store(n as u64, Ordering::Relaxed);
+        shared.read_next.store(self.frames_total, Ordering::Release);
         let gen = shared.gen.load(Ordering::Acquire);
         if gen != self.acked {
             let all = consumer.slots();
@@ -723,7 +758,7 @@ mod tests {
 
     fn parts(ch: usize, cap: usize) -> (Renderer, Arc<StreamShared>, Producer<f32>, Consumer<f32>) {
         let (p, c) = RingBuffer::<f32>::new(cap * ch);
-        let shared = Arc::new(StreamShared { gen: AtomicU64::new(0), acked: AtomicU64::new(0), base: AtomicU64::new(NO_BASE) });
+        let shared = Arc::new(StreamShared::new());
         (Renderer::new(ch, 1), shared, p, c)
     }
 

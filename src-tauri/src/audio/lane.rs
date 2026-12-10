@@ -15,6 +15,11 @@
 //! - ずれの直し（`control`・`song_pos_at`）は「送った所」（`k_start + 送った量`）で数える
 //! - 世代：入り直す（flush）たびに上げる。違う世代の帰りは捨てる
 //! - 響きを切る：flush に「切るか」を渡し、印を OR で足す。門を開けたあと最初に送るブロックに「切る」を付けて印を下ろす
+//! - 強いリセットの門（3.7。作者の決定 2026-12-10 の②）：並びに強いリセットのプラグインがあると子が知らせている（`PluginPort::strong_reset`）
+//!   切る門では、先に問い合わせ（「切る」つき・音なし）を送り、子が動かし直しを終えた答えが返るまで頭のブロックを送らない。
+//!   コールバックが門のフレームに近づいたら（`tuning::RESTART_WAIT_MARGIN_MS`）待つのをやめ、今までどおり送る（頭は動かし直しが済むまで無音）。
+//!   デバイスが大きく先を読む出力では待てる長さが足りないので、`note_reach` でどれだけ先を読むかを測り、音声スレッドが再生開始・シークの
+//!   鳴り始めを `restart_gate_extra_ms` だけ遅らせる（作者の決定 2026-12-10「門を少し遠くする」。どの出力も同じだけ遅れる）
 //! - 曲の終わり：`eof` のあとも無音を送り続け、曲の終わり＋L まで返ってきて出力の輪へ移したら「押し出し済み」
 //! - 帰りのブロックの異常を数える（プラグインの仕様 9章の1。開発台帳の B25）：抜けて無音で埋めた・形が合わず無音にした・
 //!   「動かし直しで無音」の印・返るはずの無いもの。違う世代を捨てたもの（入り直すたびに出る）は数えない
@@ -25,7 +30,7 @@ use super::output::OutputStream;
 use super::plugin_link::{BlockHead, PluginLink};
 use super::resample::{spread_stereo, StretchConverter};
 use super::song_ring::{SongRing, RING_CHANNELS};
-use super::sync::{follower_ratio, ms_to_ns, tuning, Clock, Gate, Pi, StreamTiming};
+use super::sync::{follower_ratio, ms_to_ns, restart_gate_extra_ms, tuning, Clock, Gate, Pi, StreamTiming};
 use super::watch::ReturnTally;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,6 +82,19 @@ struct PluginPath {
     /// 受け取ったが、出力の輪の空きが足りずにまだ書き終えていない帰り（中身は `backbuf`）
     held: Option<BlockHead>,
     backbuf: Vec<f32>,
+    /// 強いリセットの門の待ち（3.7）
+    hold: Hold,
+}
+
+/// 強いリセットの門の待ち（プラグインの仕様 3.7）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Hold {
+    /// 待たない（強いリセットの無い並び・切らない門・待ち終えた）
+    Off,
+    /// 問い合わせ（「切る」つき）をまだ送れていない（行きがいっぱい）
+    Ask,
+    /// 問い合わせを送った。答え（子が動かし直しを終えた）が返るまで、頭のブロックを送らない
+    Wait,
 }
 
 impl PluginPath {
@@ -97,6 +115,7 @@ impl PluginPath {
             pushed: 0,
             held: None,
             backbuf: Vec::new(),
+            hold: Hold::Off,
         }
     }
 
@@ -116,6 +135,7 @@ impl PluginPath {
         self.head_dropped = 0;
         self.pushed = 0;
         self.held = None;
+        self.hold = Hold::Off;
     }
 
     /// 入り直す：世代を上げる（前の世代の帰りは捨てる）
@@ -131,6 +151,32 @@ impl PluginPath {
             }
         }
     }
+}
+
+/// テストだけ：Lane の今の様子（`Lane::probe`。プラグインの仕様 9章の2・3 の計測）
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LaneProbe {
+    /// 門を開いて鳴らしている
+    pub running: bool,
+    /// 門のフレームと、門の時刻（QPC ns）
+    pub k_start: u64,
+    pub gate_t_ns: f64,
+    /// 門で鳴らす曲の位置（曲のフレーム。送った所からの逆算）
+    pub song_start: f64,
+    /// プラグインを通している
+    pub plugin_on: bool,
+    /// 受け渡しの L・門を開いてから送った量・返ってきて出力の輪へ移した所（プラグインの出口のフレーム）・出力の輪へ書いた量
+    pub latency: u32,
+    pub sent: u64,
+    pub returned: u64,
+    pub pushed: u64,
+    /// 曲の終わり＋L まで返ってきた（3.6 の押し出し済み）
+    pub pushed_out: bool,
+    /// 受け渡しの世代
+    pub generation: u64,
+    /// 強いリセットの門で、子の答えを待っている（3.7）
+    pub holding: bool,
 }
 
 pub struct Lane {
@@ -165,7 +211,16 @@ pub struct Lane {
     block_max: usize,
     /// 帰りのブロックの異常の数え（9章の1。音声スレッドが1分ごとに `take_returns` で読む）
     returns: ReturnTally,
+    /// 強いリセットの門で、子の答えを待ちきれずに送り始めた（3.7。音声スレッドが `take_restart_late` で読んでログに出す）
+    restart_late: bool,
+    /// 「次のコールバックが読み始めるフレーム＋その長さ」が今鳴っているフレームより何フレーム先か、の最大（前の窓・今の窓。3.7）
+    reach: [u64; 2],
+    /// 今の窓を始めた時刻（QPC ns）
+    reach_since: u64,
 }
+
+/// `Lane::note_reach` の窓の長さ（ms）。前の窓と今の窓の最大を使うので、0.5〜1 秒の間の最大になる
+const REACH_WINDOW_MS: u64 = 500;
 
 impl Lane {
     /// 作り直した Lane は、最初の門で響きを切る（3.7 の表「Lane を作り直す」）
@@ -194,6 +249,9 @@ impl Lane {
             k_start: 0,
             block_max,
             returns: ReturnTally::default(),
+            restart_late: false,
+            reach: [0; 2],
+            reach_since: 0,
         }
     }
 
@@ -234,15 +292,86 @@ impl Lane {
         self.cut_next
     }
 
+    /// 強いリセットの門で、子が動かし直しを終える前に送り始めた（3.7）。読んだら下ろす
+    pub fn take_restart_late(&mut self) -> bool {
+        std::mem::take(&mut self.restart_late)
+    }
+
+    /// デバイスがどれだけ先を読むかを測る（3.7。音声スレッドが `tick` のたびに呼ぶ）。「次のコールバックが読み始めるフレーム＋その長さ」と
+    /// 今鳴っているフレームの差の最大を、0.5〜1 秒の窓で持つ。コールバックの直後がいちばん大きく、デバイスの先読み＋コールバック2回ぶん
+    pub fn note_reach(&mut self, now_ns: u64) {
+        if now_ns.saturating_sub(self.reach_since) >= ms_to_ns(REACH_WINDOW_MS) {
+            self.reach = [self.reach[1], 0];
+            self.reach_since = now_ns;
+        }
+        let (Some(r), Some(f)) = (self.stream.callback_reach(), self.timing.frame_at(now_ns as f64)) else { return };
+        let d = r as f64 - f;
+        if d.is_finite() && d > 0.0 {
+            self.reach[1] = self.reach[1].max(d as u64);
+        }
+    }
+
+    /// 次の門が強いリセットの門（プラグインを通していて、切る印が立っていて、子が「強いリセットがある」と言っている）なら、
+    /// 答えを待てる長さのために鳴り始めを遅らせる量（ms。`sync::restart_gate_extra_ms`）。それ以外・まだ測れていなければ 0（3.7）
+    pub fn restart_gate_extra_ms(&self) -> u64 {
+        if !self.plugin_on() || !self.cut_next || !self.plugin.as_ref().is_some_and(|p| p.link.port.strong_reset()) {
+            return 0;
+        }
+        let reach = self.reach[0].max(self.reach[1]);
+        restart_gate_extra_ms(reach as f64 * 1000.0 / self.stream.rate.max(1) as f64)
+    }
+
+    /// 強いリセットの門で、子の答えを待っている（頭のブロックをまだ送らない。3.7）
+    pub fn holding_for_restart(&self) -> bool {
+        self.plugin.as_ref().is_some_and(|p| p.hold != Hold::Off)
+    }
+
     /// Running でプラグインを通していて、まだ押し出し済みでない（3.6。曲の終わりのログに使う。待ちはしない）
     pub fn push_out_missing(&self) -> bool {
         self.phase == Phase::Running && self.plugin_on() && !self.plugin.as_ref().is_some_and(|p| p.pushed_out)
     }
 
+    /// テストだけ：今の様子（プラグインの仕様 9章の2・3 を測る `thread::rig::RealtimeRig` が、`tick` のたびに読む）。
+    /// 曲の位置は「送った所」から逆算する（`next_out_pos − 送った量 / 倍率`。倍率が名目のままの基準の出力なら門の曲の位置）
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn probe(&self) -> LaneProbe {
+        let p = self.plugin.as_ref();
+        LaneProbe {
+            running: self.phase == Phase::Running,
+            k_start: self.k_start,
+            gate_t_ns: self.gate_t_ns,
+            song_start: self.next_out_pos - (self.w_abs.saturating_sub(self.k_start)) as f64 / self.ratio(),
+            plugin_on: self.plugin_on(),
+            latency: p.map_or(0, |p| p.link.latency),
+            sent: p.map_or(0, |p| p.sent),
+            returned: p.map_or(0, |p| p.returned),
+            pushed: p.map_or(0, |p| p.pushed),
+            pushed_out: p.is_some_and(|p| p.pushed_out),
+            generation: p.map_or(0, |p| p.generation()),
+            holding: self.holding_for_restart(),
+        }
+    }
+
     /// コールバックの時刻の記録を取り込み、温まったら Idle へ。輪を空にし終えたら Idle へ
     pub fn poll(&mut self) {
         let t = &mut self.timing;
-        self.stream.drain_timing(|r| t.add(r.frames_before, r.callback_ns, r.playback_ns));
+        // テストだけ：記録をそのまま外へ写す（`sync::tap`。開発台帳の B15 の実機の記録）
+        #[cfg(feature = "test-support")]
+        let tap = crate::audio::sync::tap::sender().map(|tx| (tx, self.stream.serial, self.stream.name.clone(), self.stream.rate));
+        self.stream.drain_timing(|r| {
+            #[cfg(feature = "test-support")]
+            if let Some((tx, serial, name, rate)) = tap.as_ref() {
+                let _ = tx.send(crate::audio::sync::tap::TapRecord {
+                    serial: *serial,
+                    name: name.clone(),
+                    rate: *rate,
+                    frames_before: r.frames_before,
+                    callback_ns: r.callback_ns,
+                    playback_ns: r.playback_ns,
+                });
+            }
+            t.add(r.frames_before, r.callback_ns, r.playback_ns)
+        });
         match self.phase {
             // 温まる途中で空にする要求を出していたら、それが済むまで待つ（済む前に書くと、書いた分まで空にされる）
             Phase::Warming if self.timing.ready() && self.stream.flush_done() => self.phase = Phase::Idle,
@@ -312,6 +441,14 @@ impl Lane {
         if !self.plugin_on() {
             // プラグインを通さない門では、切る相手がいない
             self.cut_next = false;
+        } else if self.cut_next {
+            // 強いリセットの門（3.7）：並びに強いリセットのプラグインがあれば、先に問い合わせを送り、答えを待ってから頭を送る。
+            // 無い並びは今までどおり（最初のブロックで切る）
+            if let Some(p) = self.plugin.as_mut() {
+                if p.link.port.strong_reset() {
+                    p.hold = Hold::Ask;
+                }
+            }
         }
         self.phase = Phase::Running;
         true
@@ -371,6 +508,9 @@ impl Lane {
     /// プラグインを通す出力：帰りを出力の輪へ移し、先に書く量の上限まで送る
     fn fill_plugin(&mut self, ring: &SongRing) {
         self.pull_back();
+        if !self.hold_done() {
+            return;
+        }
         let limit = (self.stream.rate as u64 * tuning::PLUGIN_AHEAD_MS / 1000) as i64;
         let end = ring.end_frame();
         // 1回の呼び出しで送りすぎない（命令への反応を遅らせないため）
@@ -419,6 +559,38 @@ impl Lane {
         }
     }
 
+    /// 強いリセットの門の待ち（3.7）：待たなくてよければ true。問い合わせを送っていなければ送る。
+    /// コールバックが門のフレームに近づいたら（次のコールバックの読み始め＋その長さ＋`RESTART_WAIT_MARGIN_MS` が門に届いたら）、
+    /// 答えを待たずに送り始める。コールバックは周期で来るので、これに届いたのを見つけるのはふつう前のコールバックの直後（起こし役は
+    /// 2ms ごと）で、門を読むコールバックまで1周期（10ms）近く残る。そこから送れば、「L＋先に書く量」はその前に返る（9章の2 で 4ms 以内）
+    /// ので、頭は今までどおり無音の帰りで埋まり（音の穴にならない）、3.9 の「動かし直しで無音」の数えも今までと同じく始まる
+    fn hold_done(&mut self) -> bool {
+        if !self.holding_for_restart() {
+            return true;
+        }
+        let margin = self.stream.rate as u64 * tuning::RESTART_WAIT_MARGIN_MS / 1000;
+        let near = self.stream.callback_near(self.k_start, margin);
+        let Some(p) = self.plugin.as_mut() else { return true };
+        if p.hold == Hold::Ask {
+            // 問い合わせ：音は送らない（1 フレームの無音）。通し番号と送った量には数えない
+            let head = BlockHead { seq: p.seq, generation: p.generation(), frames: 1, cut: true, discard: false, silent: false, probe: true };
+            if p.link.port.send(head, &[0.0, 0.0]) {
+                self.cut_next = false;
+                p.hold = Hold::Wait;
+            }
+        }
+        if p.hold == Hold::Off {
+            return true;
+        }
+        if near {
+            // 待ちきれない：送り始める。問い合わせを送れていなければ、今までどおり最初のブロックで切る（`cut_next` が残っている）
+            p.hold = Hold::Off;
+            self.restart_late = true;
+            return true;
+        }
+        false
+    }
+
     /// 変換器の出した分を、10ms までのブロックに区切って送る。全部送れたら true（行きがいっぱいなら残して false）
     fn send_pending(&mut self, end: Option<i64>) -> bool {
         let block_max = self.block_max;
@@ -431,7 +603,7 @@ impl Lane {
             let f = (total - off).min(block_max);
             // 丸ごと頭の L に入るブロックは、処理だけさせて返させない
             let discard = p.sent + f as u64 <= latency;
-            let head = BlockHead { seq: p.seq, generation: p.generation(), frames: f as u32, cut: self.cut_next, discard, silent: false };
+            let head = BlockHead { seq: p.seq, generation: p.generation(), frames: f as u32, cut: self.cut_next, discard, silent: false, probe: false };
             if !p.link.port.send(head, &p.pending[off * RING_CHANNELS..(off + f) * RING_CHANNELS]) {
                 all = false;
                 break;
@@ -479,6 +651,13 @@ impl Lane {
                     }
                     let Some(h) = p.link.port.recv(&mut p.backbuf) else { break };
                     if h.generation != p.link.generation {
+                        continue;
+                    }
+                    if h.probe {
+                        // 強いリセットの門の答え（3.7）：子が動かし直しを終えた。待ちをやめたあとに届いた答えは捨てる
+                        if p.hold == Hold::Wait {
+                            p.hold = Hold::Off;
+                        }
                         continue;
                     }
                     p.held = Some(h);
@@ -892,6 +1071,185 @@ mod tests {
         assert!(plain.cut_pending());
         arm(&mut plain, 0.0);
         assert!(!plain.cut_pending());
+    }
+
+    /// 強いリセットの門（3.7。作者の決定 2026-12-10 の②）：並びに強いリセットがあると子が知らせていれば、切る門では先に問い合わせ
+    /// （「切る」つき・音なし）だけを送り、答えが返るまで頭を送らない。答えが返ったら頭から送り、`song_start` の音が門のフレームで
+    /// 欠けずに鳴る（L 0・480・0.5 秒ぶん）。問い合わせは通し番号と送った量に数えない。「動かし直しで無音」の帰りは出ない
+    #[test]
+    fn strong_reset_gate_waits_for_the_restart_and_keeps_the_head() {
+        let ring = song(100_000, false);
+        for latency in [0usize, 480, 24_000] {
+            let (mut lane, mut sink, st) = plugin_lane(latency, 0.0);
+            {
+                let mut s = st.lock().unwrap();
+                s.strong = true;
+                s.restart_slow = true;
+            }
+            arm(&mut lane, 10_000.0);
+            pump(&mut lane, &ring, 8);
+            {
+                let s = st.lock().unwrap();
+                assert_eq!(s.sent.len(), 1, "L {latency}: only the question goes out while the child restarts");
+                assert!(s.sent[0].probe && s.sent[0].cut && s.sent[0].frames == 1);
+            }
+            assert!(lane.holding_for_restart() && !lane.cut_pending() && sent(&lane) == 0);
+            assert!(sink.drain().is_empty());
+            // UI スレッドが済ませた：答えが返り、頭から送る
+            st.lock().unwrap().finish_restart();
+            pump(&mut lane, &ring, 8);
+            assert!(!lane.holding_for_restart() && !lane.take_restart_late());
+            let out = sink.drain();
+            assert!(out.len() >= 2 * LIMIT as usize, "L {latency}: only {} frames came back", out.len() / 2);
+            for (i, fr) in out.chunks(2).enumerate() {
+                assert_eq!(fr, &[10_000.0 + i as f32, -(10_000.0 + i as f32)], "L {latency}: frame {i}");
+            }
+            let s = st.lock().unwrap();
+            let gen = lane.plugin.as_ref().unwrap().generation();
+            let blocks: Vec<&BlockHead> = s.sent.iter().filter(|h| h.generation == gen && !h.probe).collect();
+            assert!(blocks.len() > 2 && blocks[0].seq == 0 && !blocks.iter().any(|h| h.cut), "L {latency}: the cut went with the question");
+            assert_eq!((s.cuts, s.probes.len()), (1, 1));
+            drop(s);
+            let r = lane.take_returns();
+            assert_eq!((r.restarting, r.unexpected, r.missing), (0, 0, 0), "L {latency}");
+        }
+    }
+
+    /// 強いリセットの無い並び・切らない門では問い合わせを送らない（今までどおり最初のブロックで切る）。
+    /// 強いリセットがあっても、子がすぐ答えれば待ちは数 ms の往復だけ
+    #[test]
+    fn plain_chains_and_uncut_gates_do_not_ask() {
+        let ring = song(100_000, false);
+        let (mut lane, mut sink, st) = plugin_lane(0, 0.0);
+        arm(&mut lane, 0.0);
+        pump(&mut lane, &ring, 2);
+        assert!(st.lock().unwrap().probes.is_empty());
+        assert!(st.lock().unwrap().sent[0].cut);
+        // 強いリセットがあっても、切らない門（一時停止からの再開・同期の入り直し）では問わない
+        st.lock().unwrap().strong = true;
+        lane.flush(false);
+        sink.ack_flush();
+        lane.poll();
+        arm(&mut lane, 0.0);
+        assert!(!lane.holding_for_restart());
+        pump(&mut lane, &ring, 2);
+        assert!(st.lock().unwrap().probes.is_empty());
+        // 切る門：子がすぐ答える（UI スレッドが空いている）なら、答えを受け取った次の呼び出しで頭から送る
+        lane.flush(true);
+        sink.ack_flush();
+        lane.poll();
+        arm(&mut lane, 0.0);
+        assert!(lane.holding_for_restart());
+        pump(&mut lane, &ring, 1);
+        assert!(lane.holding_for_restart() && sent(&lane) == 0);
+        pump(&mut lane, &ring, 1);
+        assert!(!lane.holding_for_restart() && sent(&lane) >= LIMIT);
+        assert_eq!(st.lock().unwrap().probes.len(), 1);
+    }
+
+    /// 強いリセットの門で子が答えない（UI スレッドが塞がっている）：コールバックが門のフレームに近づいたら待つのをやめて送る。
+    /// 頭は無音の帰り（「動かし直しで無音」）で埋まり、音の穴は出ない（デバイスが 10・52ms 先を読んでも）。動かし直しが済んだら、
+    /// その位置の曲から鳴る（ずれない）。遅れて届いた答えは捨てる（返るはずの無いものに数えない）
+    #[test]
+    fn strong_reset_gate_gives_up_before_the_callback_reads_the_gate() {
+        let ring = song(100_000, false);
+        let step = RATE as u64 * tuning::PLUGIN_WAKE_MS as u64 / 1000;
+        for lead_ms in [10u64, 52] {
+            for latency in [0usize, 480] {
+                let lead = RATE as u64 * lead_ms / 1000;
+                let (mut lane, mut sink, st) = plugin_lane(latency, 0.0);
+                {
+                    let mut s = st.lock().unwrap();
+                    s.strong = true;
+                    s.restart_slow = true;
+                }
+                arm(&mut lane, 10_000.0);
+                let start = K - 3_840;
+                let mut cb_end = (start + lead) / 480 * 480 + 480;
+                sink.start_device(cb_end - 480);
+                let (mut holes, mut heard) = (0usize, vec![]);
+                let mut gave_up_at = None;
+                let mut finished_at = None;
+                for s in 0..400u64 {
+                    let now = start + s * step;
+                    while cb_end <= now + lead {
+                        let first = cb_end - 480;
+                        let mut out = vec![];
+                        holes += sink.render(480, &mut out);
+                        if first + 480 > K {
+                            let from = first.max(K);
+                            for (j, fr) in out.chunks(2).enumerate() {
+                                heard.push((from + j as u64, fr[0]));
+                            }
+                        }
+                        cb_end += 480;
+                    }
+                    lane.fill(&ring);
+                    if gave_up_at.is_none() && !lane.holding_for_restart() {
+                        assert!(lane.take_restart_late(), "lead {lead_ms} L {latency}: stopped waiting without the late mark");
+                        gave_up_at = Some(cb_end - 480);
+                    }
+                    // 門から 30ms のころに UI スレッドが空いた
+                    if finished_at.is_none() && now >= K + 1_440 {
+                        st.lock().unwrap().finish_restart();
+                        finished_at = Some(now);
+                    }
+                }
+                let next = gave_up_at.unwrap_or_else(|| panic!("lead {lead_ms} L {latency}: never stopped waiting"));
+                // やめたのは、コールバックが門を読む前（次に読み始める所＋1回＋`RESTART_WAIT_MARGIN_MS` が門に届いたとき）
+                let margin = RATE as u64 * tuning::RESTART_WAIT_MARGIN_MS / 1000;
+                assert!(next < K && next + 480 + margin >= K, "lead {lead_ms} L {latency}: stopped waiting with the callback at {next} (gate {K})");
+                assert_eq!(holes, 0, "lead {lead_ms} L {latency}: the head must be filled with silent returns, not holes");
+                // 頭は無音、動かし直しが済んだあとは曲がそのフレームの位置で鳴る
+                let first_sound = heard.iter().find(|(_, v)| *v != 0.0).map(|(f, _)| *f).expect("it never resumed");
+                assert!(first_sound > K, "lead {lead_ms} L {latency}: the head should stay silent until the restart is done");
+                for &(f, v) in heard.iter().filter(|(f, _)| *f >= first_sound) {
+                    assert_eq!(v, 10_000.0 + (f - K) as f32, "lead {lead_ms} L {latency}: frame {}", f - K);
+                }
+                let r = lane.take_returns();
+                assert!(r.restarting > 0, "lead {lead_ms} L {latency}: silent returns are counted as before (3.9)");
+                assert_eq!((r.unexpected, r.missing, r.malformed), (0, 0, 0), "lead {lead_ms} L {latency}: the late answer is dropped quietly");
+            }
+        }
+    }
+
+    /// 問い合わせを送れない（行きがいっぱい）まま門が近づいたら、今までどおり最初のブロックで切る
+    #[test]
+    fn a_question_that_cannot_be_sent_falls_back_to_the_first_block_cut() {
+        let ring = song(100_000, false);
+        let (mut lane, mut sink, st) = plugin_lane(0, 0.0);
+        st.lock().unwrap().hold = true;
+        arm(&mut lane, 0.0);
+        pump(&mut lane, &ring, 1);
+        {
+            let mut s = st.lock().unwrap();
+            assert!(s.queued() > 0);
+            s.capacity = s.queued();
+            s.strong = true;
+        }
+        lane.flush(true);
+        sink.ack_flush();
+        lane.poll();
+        arm(&mut lane, 0.0);
+        pump(&mut lane, &ring, 4);
+        let gen = lane.plugin.as_ref().unwrap().generation();
+        assert!(lane.holding_for_restart() && lane.cut_pending());
+        assert!(!st.lock().unwrap().sent.iter().any(|h| h.generation == gen));
+        // コールバックが門に近づいた：送れないまま待つのをやめる。切る印は最初のブロックのために残る
+        sink.start_device(K - 480);
+        sink.render(480, &mut vec![]);
+        pump(&mut lane, &ring, 1);
+        assert!(!lane.holding_for_restart() && lane.take_restart_late() && lane.cut_pending());
+        {
+            let mut s = st.lock().unwrap();
+            s.hold = false;
+            s.process_all();
+        }
+        pump(&mut lane, &ring, 2);
+        assert!(!lane.cut_pending());
+        let s = st.lock().unwrap();
+        let mine: Vec<&BlockHead> = s.sent.iter().filter(|h| h.generation == gen).collect();
+        assert!(!mine.is_empty() && mine[0].cut && !mine.iter().any(|h| h.probe), "{mine:?}");
     }
 
     /// 世代：入り直す前に送ったブロックが遅れて返ってきても捨てる（新しい門の頭に前の音が混ざらない）

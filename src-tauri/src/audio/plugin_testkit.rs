@@ -7,6 +7,8 @@
 //! - `ThreadRig`：音声スレッドの中身（`thread.rs`）を出力1つで回す。子が止まったら素通りに戻り、鳴り続けるかを見る。
 //!   音の穴（出力の輪が足りずに無音で出したフレーム）が出たら `step` が落ちる。穴が出てよい区間は、テストが
 //!   `allow_holes`／`forbid_holes` で挟む（開発台帳の B14）
+//! - `RealtimeRig`：音声スレッドの中身を実時間で回す（起こし役も本物。デバイスの代わりのスレッドが 10ms ごとに読む）。
+//!   プラグインの仕様 9章の2・3 の計測（`tests\plugin_measure.rs`）
 
 use std::time::{Duration, Instant};
 
@@ -17,6 +19,8 @@ use super::song_ring::SongRing;
 use super::sync::Gate;
 
 pub use super::thread::rig::ThreadRig;
+/// 実時間で回す組み立て（プラグインの仕様 9章の2・3 の計測。`tests\plugin_measure.rs`）
+pub use super::thread::rig::{Callback, LaneProbe, RealtimeRig, Tick};
 
 /// 出力のレート（曲も同じレート。変換器はそのまま通す）
 pub const RATE: u32 = 48_000;

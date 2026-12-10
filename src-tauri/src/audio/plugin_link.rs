@@ -22,6 +22,10 @@ pub struct BlockHead {
     pub discard: bool,
     /// 帰り：並びのどれかを動かし直し中で、無音にして返した（3.3・3.9。本体はこれが続く長さを見る）
     pub silent: bool,
+    /// 強いリセットの門の問い合わせ（3.7）。行き：子は音を処理せず（中身は 1 フレームの無音）、「切る」なら並びを切ってから、
+    /// 動かし直しが済んだら同じ頭で答える。帰り：その答え（子が動かし直しを終えた）。Lane は答えを待ってから頭のブロックを送る。
+    /// 通し番号と送った量には数えない
+    pub probe: bool,
 }
 
 /// プラグインとの受け渡しの口。音声スレッドの中だけで呼ぶ。**どれも待たない**
@@ -37,6 +41,11 @@ pub trait PluginPort: Send {
     /// 帰りの合図。起こし役（`audio::waker`）が待つ。無ければ None
     fn wake_handle(&self) -> Option<WakeSource> {
         None
+    }
+    /// 並びに、門で動かし直すプラグイン（強いリセット。3.7）がある。真なら Lane は切る門で問い合わせを送り、答えを待ってから
+    /// 頭のブロックを送る。子の書いた値なので、使うのは「待つか」だけ（待つのはコールバックが門に近づくまで。3.14）
+    fn strong_reset(&self) -> bool {
+        false
     }
 }
 
@@ -111,6 +120,15 @@ pub(crate) mod fake {
         pub cuts: usize,
         /// 真なら「子が止まった」（`alive` が false）
         pub dead: bool,
+        /// 並びに強いリセットのプラグインがある（`strong_reset` で本体に見せる。3.7）
+        pub strong: bool,
+        /// 真の間、問い合わせ（切る印つき）を受けたら動かし直し中になり、`finish_restart` まで答えず、ブロックを無音で返す
+        /// （「動かし直しで無音」の印つき）。偽なら問い合わせにすぐ答える
+        pub restart_slow: bool,
+        /// 動かし直し中（問い合わせの答えを持っている）
+        restarting: Option<BlockHead>,
+        /// 届いた問い合わせ（頭だけ）
+        pub probes: Vec<BlockHead>,
     }
 
     impl FakeState {
@@ -127,9 +145,34 @@ pub(crate) mod fake {
                 return;
             }
             while let Some((head, samples)) = self.queue.pop_front() {
+                if head.probe {
+                    // 強いリセットの門の問い合わせ（3.7）：音は処理しない
+                    self.probes.push(head);
+                    if head.cut {
+                        self.cuts += 1;
+                        self.reset_state();
+                        if self.restart_slow {
+                            self.restarting = Some(head);
+                            continue;
+                        }
+                    }
+                    if self.restarting.is_none() {
+                        self.back.push_back((head, vec![0.0; 2]));
+                    } else {
+                        self.restarting = Some(head);
+                    }
+                    continue;
+                }
                 if head.cut {
                     self.cuts += 1;
                     self.reset_state();
+                }
+                if self.restarting.is_some() {
+                    // 動かし直し中：そのプラグインは処理を呼ばず、出口を無音にして返す（3.13）
+                    if !head.discard && !self.drop_seqs.contains(&head.seq) {
+                        self.back.push_back((BlockHead { silent: true, ..head }, vec![0.0; samples.len()]));
+                    }
+                    continue;
                 }
                 let mut out = Vec::with_capacity(samples.len());
                 for &x in &samples {
@@ -154,6 +197,14 @@ pub(crate) mod fake {
         /// 行きに届いて、まだ処理していないブロックの数
         pub(crate) fn queued(&self) -> usize {
             self.queue.len()
+        }
+
+        /// 動かし直しを終える（UI スレッドが済ませた）：中を空にして処理に戻し、持っていた問い合わせに答える
+        pub(crate) fn finish_restart(&mut self) {
+            if let Some(h) = self.restarting.take() {
+                self.reset_state();
+                self.back.push_back((h, vec![0.0; 2]));
+            }
         }
     }
 
@@ -184,6 +235,10 @@ pub(crate) mod fake {
 
         fn alive(&self) -> bool {
             !self.0.lock().unwrap().dead
+        }
+
+        fn strong_reset(&self) -> bool {
+            self.0.lock().unwrap().strong
         }
     }
 

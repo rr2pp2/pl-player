@@ -797,6 +797,11 @@ impl super::chain::Effect for Vst3Effect {
         self.0.silenced()
     }
 
+    fn strong_reset(&self) -> bool {
+        let sh = &*self.0;
+        sh.strong_reset.load(Ordering::Acquire) && sh.enabled.load(Ordering::Acquire) && !sh.failed.load(Ordering::Acquire)
+    }
+
     fn poll(&mut self) {
         let sh = &*self.0;
         sh.step();
@@ -2059,6 +2064,21 @@ mod tests {
         e.cut();
         assert_eq!(sh.restart.load(Ordering::Acquire), R_STOPPED);
         assert!(e.restarting());
+    }
+
+    /// 本体へ知らせる「強いリセットがある」（3.7）は、使っているものだけ（L の上限で外した・断ったものは数えない）
+    #[test]
+    fn strong_reset_is_reported_only_for_plugins_in_use() {
+        let (_w, sh) = fake(0);
+        let e = Vst3Effect(sh.clone());
+        assert!(!e.strong_reset());
+        sh.strong_reset.store(true, Ordering::Release);
+        assert!(e.strong_reset());
+        sh.enabled.store(false, Ordering::Release);
+        assert!(!e.strong_reset(), "taken out by the latency cap");
+        sh.enabled.store(true, Ordering::Release);
+        sh.failed.store(true, Ordering::Release);
+        assert!(!e.strong_reset(), "refused by the plugin");
     }
 
     /// バイパスの値を持たないプラグインを切ると、処理を呼ばず L だけ遅らせる（L は変わらない）。値を持てば値で知らせる

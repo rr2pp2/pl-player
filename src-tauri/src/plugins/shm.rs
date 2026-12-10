@@ -3,7 +3,9 @@
 //! - 名前を付けない。本体が作り、継いだハンドルでだけ子が開ける
 //! - 頭：印（固定の 8 バイト）・形の版・チャンネル数（2）・1ブロックの最大フレーム数・輪の数・出力のレート
 //! - 行き（本体 → 子）と帰り（子 → 本体）の、ブロックの輪（64 個）。書く側と読む側の位置は原子変数（1人が書き、1人が読む）
-//! - 1ブロック：通し番号・世代・フレーム数・印（行きは「切る」「捨てる」。帰りは「動かし直しで無音」）・左と右の音（f32 の列）
+//! - 1ブロック：通し番号・世代・フレーム数・印（行きは「切る」「捨てる」。帰りは「動かし直しで無音」。行き・帰りとも「問い合わせ」）・
+//!   左と右の音（f32 の列）
+//! - 子が書く知らせ：並びに強いリセットのプラグインがある（3.7。本体は「待つか」にだけ使う）
 //! - 大きさはレートの最大（384kHz）の 10ms で作り、レートが変わっても作り直さない
 //!
 //! **相手の書いた値は信じない**（3.14）。自分の位置は自分の手元（共有メモリの外）に持ち、共有メモリへは書くだけにする
@@ -32,8 +34,9 @@ use crate::audio::sync::qpc_now_ns;
 
 /// 頭の印（人が手で `--pl-plugin-host` を付けて起動したとき、ここが合わなければ何もせず終わる。3.2）
 pub const MAGIC: [u8; 8] = *b"PLPLUGSM";
-/// 形の版（形を変えたら上げる。本体と子は同じ exe なので、合わないのは手で起動したときだけ）
-pub const VERSION: u32 = 1;
+/// 形の版（形を変えたら上げる。本体と子は同じ exe なので、合わないのは手で起動したときだけ）。
+/// 2：強いリセットの門の問い合わせの印と、子が書く「強いリセットがある」を足した（2026-12-10）
+pub const VERSION: u32 = 2;
 const CHANNELS: u32 = 2;
 const BLOCKS: usize = RING_BLOCKS;
 const MAX_FRAMES: usize = MAX_BLOCK_FRAMES;
@@ -41,6 +44,8 @@ const MAX_FRAMES: usize = MAX_BLOCK_FRAMES;
 const FLAG_CUT: u32 = 1;
 const FLAG_DISCARD: u32 = 2;
 const FLAG_SILENT: u32 = 4;
+/// 強いリセットの門の問い合わせ（行き）とその答え（帰り）。3.7
+const FLAG_PROBE: u32 = 8;
 
 #[repr(C, align(64))]
 struct Header {
@@ -66,6 +71,8 @@ struct Top {
     /// 帰り：子が書いた数・本体が読んだ数
     back_w: Pos,
     back_r: Pos,
+    /// 子が書く：並びに強いリセットのプラグインがある（0／1。3.7）
+    strong: Pos,
 }
 
 #[repr(C, align(64))]
@@ -371,7 +378,9 @@ impl PluginPort for HostPort {
             Some(_) => {}
         }
         let p = s.region.slot(Ring::Fwd, w);
-        let flags = if head.cut { FLAG_CUT } else { 0 } | if head.discard { FLAG_DISCARD } else { 0 };
+        let flags = if head.cut { FLAG_CUT } else { 0 }
+            | if head.discard { FLAG_DISCARD } else { 0 }
+            | if head.probe { FLAG_PROBE } else { 0 };
         unsafe {
             put_meta(p, Meta { seq: head.seq, generation: head.generation, frames: head.frames, flags });
             let (l, rr) = (left_ptr(p), right_ptr(p));
@@ -447,6 +456,7 @@ impl PluginPort for HostPort {
                 cut: false,
                 discard: false,
                 silent,
+                probe: m.flags & FLAG_PROBE != 0,
             });
         }
     }
@@ -458,6 +468,11 @@ impl PluginPort for HostPort {
 
     fn wake_handle(&self) -> Option<WakeSource> {
         Some(self.shared.wake_source())
+    }
+
+    /// 子が書いた「強いリセットがある」（3.7）。0 でなければ真（子の書いた値なので「待つか」にだけ使う。3.14）
+    fn strong_reset(&self) -> bool {
+        self.shared.region.top().strong.0.load(Ordering::Acquire) != 0
     }
 }
 
@@ -471,6 +486,8 @@ pub struct FwdBlock {
     pub frames: usize,
     pub cut: bool,
     pub discard: bool,
+    /// 強いリセットの門の問い合わせ（3.7。音は処理せず、動かし直しが済んだら `answer` で答える）
+    pub probe: bool,
 }
 
 /// 子の処理スレッドの口。メモリを確保しない・ロックしない・待たない
@@ -523,6 +540,7 @@ impl ChildRings {
                 frames: f,
                 cut: m.flags & FLAG_CUT != 0,
                 discard: m.flags & FLAG_DISCARD != 0,
+                probe: m.flags & FLAG_PROBE != 0,
             });
         }
     }
@@ -556,6 +574,30 @@ impl ChildRings {
         true
     }
 
+    /// 問い合わせに答える（3.7。同じ頭で 1 フレームの無音を、問い合わせの印つきで帰りに書く）。いっぱいなら書かずに false
+    pub fn answer(&mut self, b: &FwdBlock) -> bool {
+        let read = self.region.top().back_r.0.load(Ordering::Acquire);
+        match span(self.back_w, read) {
+            None => return false,
+            Some(d) if d >= BLOCKS as u64 => return false,
+            Some(_) => {}
+        }
+        let p = self.region.slot(Ring::Back, self.back_w);
+        unsafe {
+            put_meta(p, Meta { seq: b.seq, generation: b.generation, frames: 1, flags: FLAG_PROBE });
+            left_ptr(p).write(0.0);
+            right_ptr(p).write(0.0);
+        }
+        self.back_w += 1;
+        self.region.top().back_w.0.store(self.back_w, Ordering::Release);
+        true
+    }
+
+    /// 並びに強いリセットのプラグインがあるかを書く（3.7。処理スレッドが鎖を見て、変わったときに書く）
+    pub fn set_strong(&self, on: bool) {
+        self.region.top().strong.0.store(on as u64, Ordering::Release);
+    }
+
     /// テストだけ：形の合わない帰りを書く（本体が範囲外を読まずに捨てるかを見る）
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn push_back_raw(&mut self, seq: u64, generation: u64, frames: u32) {
@@ -586,7 +628,7 @@ mod tests {
     }
 
     fn head(seq: u64, generation: u64, frames: u32) -> BlockHead {
-        BlockHead { seq, generation, frames, cut: false, discard: false, silent: false }
+        BlockHead { seq, generation, frames, cut: false, discard: false, silent: false, probe: false }
     }
 
     fn block(frames: usize, base: f32) -> Vec<f32> {
@@ -679,6 +721,37 @@ mod tests {
         assert!(shared.silent_run_ns(now) < 1_000_000_000);
         assert_eq!(shared.silent_run_ns(now + 1_000_000_000), 0);
         assert_eq!(shared.silent_run_ns(now), 0, "reset after the gap");
+    }
+
+    /// 強いリセットの門（3.7）：問い合わせの印は子へ届き、答えは同じ頭で本体へ返る。子の書く「強いリセットがある」が本体に見える
+    #[test]
+    fn probe_and_strong_hint_travel() {
+        let (_shared, mut port, mut child) = pair();
+        assert!(!port.strong_reset());
+        child.set_strong(true);
+        assert!(port.strong_reset());
+        let mut h = head(0, 7, 1);
+        h.cut = true;
+        h.probe = true;
+        assert!(port.send(h, &block(1, 0.0)));
+        assert!(port.send(head(0, 7, 480), &block(480, 1.0)));
+        let (mut l, mut r) = (vec![0.0; MAX_FRAMES], vec![0.0; MAX_FRAMES]);
+        let a = child.peek(&mut l, &mut r).unwrap();
+        assert!(a.probe && a.cut && !a.discard && a.frames == 1);
+        child.consume();
+        let b = child.peek(&mut l, &mut r).unwrap();
+        assert!(!b.probe && !b.cut);
+        assert!(child.push_back(&b, false, &l[..480], &r[..480]));
+        child.consume();
+        assert!(child.answer(&a));
+        let mut out = Vec::new();
+        let back = port.recv(&mut out).unwrap();
+        assert!(!back.probe && back.frames == 480);
+        let ans = port.recv(&mut out).unwrap();
+        assert!(ans.probe && !ans.silent && ans.generation == 7 && ans.frames == 1);
+        assert_eq!(out, vec![0.0, 0.0]);
+        child.set_strong(false);
+        assert!(!port.strong_reset());
     }
 
     /// 子の書いた数が最大を超えたら捨てる（3.14）。位置がおかしければ壊れた印

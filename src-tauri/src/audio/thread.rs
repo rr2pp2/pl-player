@@ -1065,9 +1065,24 @@ impl AudioThread {
         for (i, s) in self.slots.iter_mut().enumerate() {
             if let Some(l) = s.lane.as_mut() {
                 l.poll();
-                // 知らせの「鳴る時刻」が跳んだ（つっかえなど。開発台帳の B15）：当てはめの点を跳んだ分ずらした
-                if let Some(ms) = l.timing.take_jump() {
-                    tracing::info!("output {i}: timing report jumped by {ms:+.1} ms; shifted the fit");
+                // デバイスがどれだけ先を読むか（強いリセットの門で鳴り始めを遅らせる量のため。プラグインの仕様 3.7）
+                l.note_reach(now);
+                // 知らせの「鳴る時刻」が跳んだ（つっかえなど。開発台帳の B15）：当てはめの点を、音の跳びとみなした分だけずらした。
+                // 受け渡しの深さも同じだけ動いた分は「知らせだけが動いた」とみなし、ずらしていない（2026-12-10）。
+                // 文の頭（`output {i}: timing report jumped`）は 10.3 の8 の確かめが探すので変えない
+                if let Some(j) = l.timing.take_jump() {
+                    let pipe = j.pipe_ms.map_or("-".to_string(), |d| format!("{d:+.1}"));
+                    let spread = j.spread_ms.map_or("-".to_string(), |d| format!("{d:.2}"));
+                    tracing::info!(
+                        "output {i}: timing report jumped by {:+.1} ms; shifted the fit by {:+.1} ms (buffer depth moved {pipe} ms, depth spread {spread} ms, report only {:+.1} ms)",
+                        j.told_ms,
+                        j.sound_ms(),
+                        j.report_ms
+                    );
+                }
+                // 知らせは跳ばないのに、受け渡しの深さだけが動いた：ログに出すだけ（当てはめは変えない。開発台帳の B15）
+                if let Some(ms) = l.timing.take_depth_move() {
+                    tracing::info!("output {i}: buffer depth moved by {:+.1} ms while the timing report did not; not followed", -ms);
                 }
             }
         }
@@ -1136,7 +1151,9 @@ impl AudioThread {
         Some(watch::line(window, tuning::PLUGIN_AHEAD_MS, &outputs, waker, woke))
     }
 
-    /// 再生を始める：温まっている出力を少し待ってから、時計を「今＋80ms」で動かす。同じ時刻で全部の門が開く
+    /// 再生を始める：温まっている出力を少し待ってから、時計を「今＋80ms」で動かす。同じ時刻で全部の門が開く。
+    /// 強いリセットの門を開ける出力が、デバイスが大きく先を読む出力なら、子の答えを待てるように全部の出力の鳴り始めを
+    /// そろって遅らせる（`Lane::restart_gate_extra_ms`。プラグインの仕様 3.7。作者の決定 2026-12-10）
     fn resolve_start(&mut self, now: u64) {
         let Some(since) = self.start_pending else { return };
         if self.track.is_none() {
@@ -1155,7 +1172,15 @@ impl AudioThread {
             return;
         }
         let pos = self.clock.pos_at(now as f64);
-        self.clock.start_at(now + ms_to_ns(tuning::GATE_LEAD_MS), pos);
+        let extra = self
+            .slots
+            .iter()
+            .filter(|s| s.on())
+            .filter_map(|s| s.lane.as_ref())
+            .map(|l| l.restart_gate_extra_ms())
+            .max()
+            .unwrap_or(0);
+        self.clock.start_at(now + ms_to_ns(tuning::GATE_LEAD_MS + extra), pos);
         self.bank.paused.store(false, Ordering::Relaxed);
         self.start_pending = None;
         self.ref_needs_offset = true;
@@ -1269,6 +1294,11 @@ impl AudioThread {
             if let Some(t) = self.track.as_ref() {
                 lane.fill(&t.ring);
             }
+            if lane.take_restart_late() {
+                // 強いリセットの門（プラグインの仕様 3.7）：子が動かし直しを終える前にコールバックが門に近づいた。今までどおり送り始め、
+                // 頭は動かし直しが済むまで無音（UI スレッドが塞がっているなど。続けば 3.9 の 1 秒・10 秒）
+                tracing::info!("output {i}: the plugin restart (strong reset) was not done before the gate; sending without waiting");
+            }
             let mut reenter = None;
             if follow {
                 if let Control::Reenter(e) = lane.control(now, &self.clock) {
@@ -1306,7 +1336,12 @@ impl AudioThread {
             let drift = l.timing.drift_ms().map_or("-".to_string(), |d| format!("{d:+.1}"));
             let jitter = l.timing.jitter_ms().map_or("-".to_string(), |d| format!("{d:.2}"));
             let last = l.timing.last_jump_ms.map_or("-".to_string(), |d| format!("{d:+.1}"));
-            parts.push(format!("output {j}: drift from the 30 s fit {drift} ms, jumps {} (last {last} ms), jitter {jitter} ms", l.timing.jumps));
+            parts.push(format!(
+                "output {j}: drift from the 30 s fit {drift} ms, jumps {} (last {last} ms), report only {:+.1} ms, depth moves {}, jitter {jitter} ms",
+                l.timing.jumps,
+                l.timing.report_bias_ms(),
+                l.timing.depth_moves
+            ));
         }
         parts.join("; ")
     }
@@ -1985,6 +2020,35 @@ mod tests {
         t.handle(Cmd::SetPlugin { slot: 9, link: None });
     }
 
+    /// 強いリセットの門（プラグインの仕様 3.7。作者の決定 2026-12-10「門を少し遠くする」）：デバイスが大きく先を読む出力に強いリセットの
+    /// 門を開けるときだけ、時計の開始（全部の出力の鳴り始め）を遅らせ、門もそこで開く。強いリセットの無い並び・先読みの小さい出力は
+    /// 「今＋80ms」のまま。遅らせる量は先読み 52ms で 17ms・62ms で 27ms
+    #[test]
+    fn a_strong_reset_gate_on_a_far_reading_device_starts_later() {
+        for (strong, lead_ms, extra) in [(false, 62u64, 0u64), (true, 10, 0), (true, 52, 17), (true, 62, 27)] {
+            let what = format!("strong {strong} lead {lead_ms} ms");
+            let (mut t, mut sink, st, _ev, _open) = plugin_thread(0);
+            st.lock().unwrap().strong = strong;
+            sink.ack_flush();
+            t.slots[0].lane.as_mut().unwrap().poll();
+            assert!(lane(&t).phase == Phase::Idle && lane(&t).cut_pending(), "{what}");
+            // デバイスが今鳴っているフレームより `lead_ms` 先を 480 フレーム読んだ直後
+            let f = lane(&t).timing.frame_at(NOW as f64).unwrap().round() as u64;
+            sink.start_device(f + OUT_RATE as u64 * lead_ms / 1000);
+            sink.render(480, &mut vec![]);
+            t.slots[0].lane.as_mut().unwrap().note_reach(NOW);
+            t.playing = true;
+            t.start_pending = Some(std::time::Instant::now() - super::START_WAIT - std::time::Duration::from_millis(10));
+            t.resolve_start(NOW);
+            let start = NOW + ms_to_ns(tuning::GATE_LEAD_MS + extra);
+            assert_eq!(t.clock.start_ns(), Some(start), "{what}");
+            t.decode(NOW);
+            t.drive_lanes(NOW);
+            // 門は時計の開始で開く（その時刻以降の最初のフレーム）
+            assert!(!lane(&t).started(start - 1) && lane(&t).started(start + ms_to_ns(1)), "{what}");
+        }
+    }
+
     /// 4段目（3.12・A2）：プラグインの用意を待っている出力は門を開けない（レートの合わない受け渡しでも待つ）。
     /// 再生を始めるときは最大 600ms 待ち、過ぎたらほかの出力から始める。合う受け渡しが付いたら開け、子が止まったら
     /// 待つのをやめて素通りで鳴らす
@@ -2410,6 +2474,9 @@ mod tests {
         pairs: Vec<(f64, f64)>,
         /// 出力ごとの、知らせの跳びとして扱った回数と最後の跳び（ms）
         jumps: [(u64, Option<f64>); 2],
+        /// 出力ごとの、「知らせだけが動いた」とみなして知らせから引いている量（ms）と、受け渡しの深さだけが動いた回数
+        report_ms: [f64; 2],
+        depth_moves: [u64; 2],
     }
 
     impl B15Run {
@@ -2420,13 +2487,15 @@ mod tests {
         fn text(&self) -> String {
             let trace: Vec<String> = self.pairs.iter().step_by(4).map(|(t, d)| format!("{t:.1}s {d:+.1}")).collect();
             format!(
-                "before {:+.2} ms, after {:+.2} ms, believed {:+.2} ms (worst {:.2}), re-entries at {:?} s, jumps {:?}; {}",
+                "before {:+.2} ms, after {:+.2} ms, believed {:+.2} ms (worst {:.2}), re-entries at {:?} s, jumps {:?}, report only {:?} ms, depth moves {:?}; {}",
                 self.before_ms,
                 self.after_ms,
                 self.believed_ms,
                 self.believed_worst_ms,
                 self.reentry_at,
                 self.jumps,
+                self.report_ms,
+                self.depth_moves,
                 trace.join(" / ")
             )
         }
@@ -2530,8 +2599,11 @@ mod tests {
         let believed_ms = (pos(0) - pos(1)) * 1000.0 / OUT_RATE as f64;
         let jump = |i: usize| t.slots[i].lane.as_ref().map_or((0, None), |l| (l.timing.jumps, l.timing.last_jump_ms));
         let jumps = [jump(0), jump(1)];
+        let timing = |i: usize| t.slots[i].lane.as_ref().map(|l| &l.timing);
+        let report_ms = [0, 1].map(|i| timing(i).map_or(0.0, |x| x.report_bias_ms()));
+        let depth_moves = [0, 1].map(|i| timing(i).map_or(0, |x| x.depth_moves));
         let pairs = pairs.iter().filter(|p| p.0 >= stall_at as f64).map(|p| ((p.0 - stall_at as f64) / 1e9, p.1)).collect();
-        B15Run { before_ms, after_ms, believed_ms, believed_worst_ms, reentry_at, pairs, jumps }
+        B15Run { before_ms, after_ms, believed_ms, believed_worst_ms, reentry_at, pairs, jumps, report_ms, depth_moves }
     }
 
     /// 開発台帳の B15：知らせ（cpal の playback）が本当の音と同じだけ跳ぶつっかえ（基準の出力が 8ms・追う側が 17.6ms・追う側が 25ms）。
@@ -2584,18 +2656,87 @@ mod tests {
         }
     }
 
-    /// 開発台帳の B15 の再現（**いまは落ちる**。手で走らせる）：知らせ（cpal の playback）が、本当の音と食い違って跳ぶつっかえ。
+    /// 開発台帳の B15（2026-12-07 に再現だけ置き、2026-12-10 に直した）：知らせ（cpal の playback）が、本当の音と食い違って跳ぶつっかえ。
     /// 基準（枠0）は本当に 8ms 遅れて知らせも 8ms、追う側（枠1）は本当は遅れないのに知らせだけが 21ms 遅れる
     /// （録った音で、付けない側が +8.1ms・付けた側は動かず、音声スレッドが付けた側を 20ms ほど動かした B15 の記録と同じ向き）。
-    /// 音声スレッドは知らせの上で2つをそろえるので、自分では合っていると見たまま（`believed_ms` は ±1.5ms）、本当の音は
-    /// 約 22ms ずれて残る（同時再生の目標の 10ms を超える）。基準の知らせが「本当は 8ms 遅れたのに 13ms 早まった」でも同じ形になる。
-    /// 知らせと音が食い違うかぎり、音声スレッドの中だけでは直せない（実際に鳴った音で確かめる仕組みが無い）
+    /// 前は、音声スレッドが知らせの上で2つをそろえ、自分では合っていると見たまま、本当の音が約 22ms ずれて残った。
+    /// いまは、追う側の跳びを受け渡しの深さと照らし合わせ（`tuning::TIMING_PIPE_WINDOW_MS`）、深さも 21ms 動いた（デバイスが輪を読む流れは動いていない）ので
+    /// 「知らせだけが動いた」とみなして当てはめをずらさない。基準の 8ms は音の跳びなので、追う側は入り直さずにずれの直しで追う。
+    /// 作り物のデバイス（`FakeDevice`）は、書く長さが毎回 480 フレームで、コールバックの時刻（cpal では位置を読んだときの QPC）が本当の音に付いてくる。
+    /// だから知らせだけが動けば、深さも同じだけ動く。実機の知らせのずれがこの形かは確かめていない（プラグインの仕様 12章の「開発台帳の B15 の直しの続き」）
     #[test]
-    #[ignore]
     fn b15_a_timing_report_that_disagrees_with_the_sound_leaves_the_outputs_apart() {
         let r = b15_run([(8.0, 8.0), (0.0, 21.0)], 40.0);
         eprintln!("{}", r.text());
         assert!(r.believed_ms.abs() <= 1.5, "the audio thread should believe they are in step: {}", r.text());
+        assert!(r.after_ms.abs() <= 10.0, "the outputs are {:+.1} ms apart in the real sound: {}", r.after_ms, r.text());
+        assert!(r.reentry_at.is_empty(), "{}", r.text());
+        assert!(r.worst_after(20.0) <= 5.0, "{}", r.text());
+        assert!((r.report_ms[1] - 21.0).abs() < 0.5 && r.report_ms[0].abs() < 0.5, "{}", r.text());
+    }
+
+    /// 開発台帳の B15（2026-12-10）：知らせと本当の音が食い違うつっかえの、ほかの形。どれも、つっかえのあと本当の音のずれが 10ms を超えて残らず、
+    /// 音声スレッドの見積もりの上でも合っている。
+    /// - 追う側だけ、知らせだけが 21ms（本当の音は動かない）：当てはめをずらさないので、入り直さず、ずれも 1ms の中
+    /// - 基準の側だけ、知らせだけが 21ms：同じ（基準をずらさないので、追う側も動かない）
+    /// - 基準が本当に 8ms 遅れたのに、知らせは 5ms 早まった（-5ms。B15 の再現の説明にある「13ms 早まった」の形）：
+    ///   深さが -13ms 動いたので、音の跳びは +8ms とみなし、追う側はずれの直しで追う
+    /// - 追う側が本当に 17.6ms 遅れたのに、知らせは 8ms しか遅れない：音の跳びは +17.6ms とみなす（入り直さずに戻る。
+    ///   PI 制御の行き過ぎは `a_timing_jump_that_matches_the_sound_is_followed_without_wandering` と同じく 5ms まで許す）
+    #[test]
+    fn timing_reports_that_disagree_with_the_sound_are_checked_against_the_callbacks() {
+        for (stalls, sound) in [
+            ([(0.0, 0.0), (0.0, 21.0)], [0.0, 0.0]),
+            ([(0.0, 21.0), (0.0, 0.0)], [0.0, 0.0]),
+            ([(8.0, -5.0), (0.0, 0.0)], [8.0, 0.0]),
+            ([(0.0, 0.0), (17.6, 8.0)], [0.0, 17.6]),
+        ] {
+            let r = b15_run(stalls, 40.0);
+            let what = format!("{stalls:?}: {}", r.text());
+            eprintln!("{what}");
+            assert!(r.reentry_at.is_empty(), "{what}");
+            // 音の跳びが無ければ、はじめから終わりまで本当の音も見積もりも 1ms 台の中。あれば、20 秒より後は 5ms の中
+            // （PI 制御の行き過ぎが 40 秒ではまだ戻りきらない。上の説明）
+            let still = sound[0] == 0.0 && sound[1] == 0.0;
+            let tol = if still { 1.0 } else { 5.0 };
+            assert!(r.worst_after(if still { 0.0 } else { 20.0 }) <= tol, "{what}");
+            assert!(r.after_ms.abs() <= tol, "{what}");
+            assert!(r.believed_ms.abs() <= tol + 0.5, "{what}");
+            for i in 0..2 {
+                let report = stalls[i].1 - sound[i];
+                assert!((r.report_ms[i] - report).abs() < 0.5, "output {i}: {what}");
+            }
+        }
+    }
+
+    /// 開発台帳の B15 の残る弱さ（2026-12-07）の直り：知らせだけが `TIMING_JUMP_HOLD_MS`（100ms）より長く外れて戻る高原は、
+    /// 前は2回の跳び（外れたときと戻ったとき）として当てはめをずらし、20ms を超える高原なら余計に2回入り直した。
+    /// いまは、どちらの跳びでも受け渡しの深さが同じだけ動く（デバイスが輪を読む流れは動いていない）ので「知らせだけが動いた」とみなし、当てはめをずらさない。
+    /// 入り直さず、見積もりの上の差も本当の音も 1ms の中。戻ったあと、知らせから引く量は 0 に戻る
+    #[test]
+    fn a_long_plateau_of_timing_reports_is_not_followed() {
+        for (slot, ms, n) in [(1usize, 25.0f64, 15u32), (0, 25.0, 15), (1, -25.0, 40), (0, 40.0, 200)] {
+            let r = b15_run_with(|d: &mut [FakeDevice]| d[slot].plateau(ms, n), 10.0);
+            let what = format!("slot {slot} {ms:+} ms x{n}: {}", r.text());
+            eprintln!("{what}");
+            assert!(r.reentry_at.is_empty(), "{what}");
+            assert!(r.worst_after(0.0) <= 1.0, "{what}");
+            assert!(r.believed_worst_ms <= 1.5, "{what}");
+            assert_eq!(r.jumps[slot].0, 2, "{what}");
+            assert!(r.report_ms[slot].abs() < 0.5, "{what}");
+        }
+    }
+
+    /// 開発台帳の B15 の残り（**いまは落ちる**。手で走らせる）：本当の音とデバイスが輪を読む流れは 17.6ms 遅れたのに、知らせは動かない形。
+    /// 知らせが跳ばないので照らし合わせの出番が無く、「深さだけが動いた」とログに出すだけで（`depth_moves`）、
+    /// 本当の音は 17.6ms ずれたまま残る。追わないのは、深さを常に見て当てはめを動かすと、深さの揺れが大きいデバイスで
+    /// ふだんの再生まで乱すおそれがあり、その揺れを実機で測っていないため（プラグインの仕様 12章の「開発台帳の B15 の直しの続き」）
+    #[test]
+    #[ignore]
+    fn b15_callbacks_that_move_without_the_timing_report_leave_the_outputs_apart() {
+        let r = b15_run([(0.0, 0.0), (17.6, 0.0)], 40.0);
+        eprintln!("{}", r.text());
+        assert_eq!(r.depth_moves[1], 1, "{}", r.text());
         assert!(r.after_ms.abs() <= 10.0, "the outputs are {:+.1} ms apart in the real sound: {}", r.after_ms, r.text());
     }
 }
@@ -2728,6 +2869,168 @@ pub mod rig {
         /// 門を開いて鳴らしている
         pub fn running(&self) -> bool {
             self.lane().is_some_and(|l| l.phase == Phase::Running)
+        }
+    }
+
+    pub use crate::audio::lane::LaneProbe;
+
+    /// コールバック1回ぶんの記録（`RealtimeRig`。録っている間だけ溜める）
+    #[derive(Debug, Clone)]
+    pub struct Callback {
+        /// 予定の時刻（QPC ns。デバイスがこのコールバックを呼ぶはずだった時刻。時刻の知らせはこの時刻で出す）
+        pub at_ns: u64,
+        /// 実際に読み始めた時刻（QPC ns）。予定より遅れた分は、デバイスの代わりのスレッドが起きるのが遅れた分
+        /// （9章の2 の検査1回目の指摘3：外れ値が測る側の遅れかを切り分けるため）
+        pub called_ns: u64,
+        /// このコールバックの最初のフレーム
+        pub first: u64,
+        /// 読む前に見た門のフレーム（無ければ None）
+        pub base: Option<u64>,
+        /// 左の音（輪から書かなかったフレームは 0）
+        pub left: Vec<f32>,
+    }
+
+    /// `RealtimeRig::pump` が `tick` のたびに渡す様子
+    #[derive(Debug, Clone)]
+    pub struct Tick {
+        /// `tick` を終えた時刻（QPC ns）
+        pub at_ns: u64,
+        /// 枠0の Lane の様子
+        pub lane: LaneProbe,
+        /// この `tick` で届いた知らせ
+        pub events: Vec<Event>,
+    }
+
+    /// 音声スレッドを**実時間で**回す組み立て（プラグインの仕様 9章の2・3 の計測。`tests\plugin_measure.rs`）。
+    /// デバイスは開かない・音は鳴らさない。
+    ///
+    /// - 音声スレッドの中身は本物（`tick`。起こし役 `Waker` も本物で、帰りの合図と 2ms のタイマーで起こす）。待ち方も本物の
+    ///   `run` と同じ（「起きて」が来るか、待ちの時間 1ms／5ms で起きて `tick`）。時刻は本物の QPC
+    /// - デバイスの代わりに、別のスレッドが 10ms ごと（実時間）に本物のコールバックの中身（`Renderer`）で 480 フレームを読む。
+    ///   時刻の知らせは「書いたフレームは呼ばれた予定の時刻の `lead_ms` 後に鳴る」で、知らせの遅れは 0（コールバックは、
+    ///   音声スレッドが見る「今鳴っているフレーム」（`timing.frame_at(今)`）より `lead_ms` 先を読む。開発台帳の B13 の形）。音の穴は本物のコールバックと同じく、枠0の数え（`OutputBank` の `CallbackCounts`）に足す
+    /// - 命令は `command` で、本物の `run` が受けたのと同じ道（`handle`）に渡す
+    pub struct RealtimeRig {
+        t: AudioThread,
+        int_rx: Receiver<super::Internal>,
+        ev: Receiver<Event>,
+        _open: Receiver<OpenRequest>,
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        recording: Arc<std::sync::atomic::AtomicBool>,
+        recs: Arc<std::sync::Mutex<Vec<Callback>>>,
+        cb: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl RealtimeRig {
+        /// 枠0に出力（48kHz・2ch）を置いて受け渡しを付ける。デバイスの代わりのスレッドはすぐ回り始め、Lane は約 200ms で温まる。
+        /// 曲は開かない（`command` で `Load`）
+        pub fn new(link: Option<PluginLink>, lead_ms: f64) -> Self {
+            use std::sync::atomic::AtomicBool;
+            let (ev_tx, ev_rx) = crossbeam_channel::unbounded();
+            let (open_tx, open_rx) = crossbeam_channel::unbounded();
+            let (int_tx, int_rx) = crossbeam_channel::unbounded();
+            let bank = Arc::new(OutputBank::new());
+            let mut t = AudioThread::new(ev_tx, bank.clone(), open_tx, Default::default());
+            t.waker = Some(super::Waker::new(int_tx, super::tuning::PLUGIN_WAKE_MS));
+            t.slots[0].spec = Some(OutputSpec { device_id: Some("test:realtime".into()), on: true, delay_ms: 0 });
+            let (stream, mut sink) = OutputStream::test_pair(RATE, 2);
+            sink.count_into(bank, 0);
+            t.slots[0].lane = Some(Lane::new(stream, link));
+            let stop = Arc::new(AtomicBool::new(false));
+            let recording = Arc::new(AtomicBool::new(false));
+            let recs = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let (s2, r2, c2) = (stop.clone(), recording.clone(), recs.clone());
+            let lead_ns = (lead_ms * 1e6) as u64;
+            let cb = std::thread::Builder::new()
+                .name("pl-test-device".into())
+                .spawn(move || {
+                    let per = (RATE / 100) as u64;
+                    let start = super::qpc_now_ns() + 5_000_000;
+                    let mut k = 0u64;
+                    while !s2.load(Ordering::Acquire) {
+                        let due = start + k * 10_000_000;
+                        let now = super::qpc_now_ns();
+                        if now < due {
+                            std::thread::sleep(std::time::Duration::from_nanos((due - now).min(2_000_000)));
+                            continue;
+                        }
+                        let called_ns = now;
+                        // 知らせは「このコールバックの最初のフレームは due＋lead に鳴る」・知らせの遅れ（playback − callback）は 0。
+                        // 遅れの知らせ（cpal の playback − callback）は鳴る時刻から引かれる（`tuning::SUBTRACT_STREAM_LATENCY`）ので、
+                        // そこに lead を入れると打ち消され、コールバックが先を読むことにならない（検査1回目の直しで見つけた）。
+                        // 開発台帳の B13 の「デバイスが今鳴っているフレーム（`frame_at(今)`）より先を読む」形にするため、両方を due＋lead にする
+                        sink.push_timing(due + lead_ns, due + lead_ns);
+                        let base = sink.base();
+                        let left = sink.render_left(per as usize);
+                        if r2.load(Ordering::Acquire) {
+                            if let Ok(mut v) = c2.lock() {
+                                v.push(Callback { at_ns: due, called_ns, first: k * per, base, left });
+                            }
+                        }
+                        k += 1;
+                    }
+                })
+                .expect("spawn the test device thread");
+            Self { t, int_rx, ev: ev_rx, _open: open_rx, stop, recording, recs, cb: Some(cb) }
+        }
+
+        /// 命令を1つ、本物の `run` と同じ道で渡す（`Load`・`Seek`・`Play`・`Pause`・`SetPlugin` など）
+        pub fn command(&mut self, c: crate::audio::engine::Command) {
+            self.t.handle_guarded(c);
+        }
+
+        /// `until` まで、本物の `run` と同じ形で回す。`tick` のたびに `seen` に様子を渡し、false が返ったらそこでやめる
+        pub fn pump(&mut self, until: std::time::Instant, mut seen: impl FnMut(&Tick) -> bool) {
+            use std::time::{Duration, Instant};
+            while Instant::now() < until {
+                let timeout = if self.t.needs_decode() { Duration::from_millis(1) } else { Duration::from_millis(5) };
+                if let Ok(i) = self.int_rx.recv_timeout(timeout) {
+                    let token = self.t.current_token();
+                    self.t.guarded(token, |t| t.handle_internal(i));
+                }
+                let token = self.t.current_token();
+                self.t.guarded(token, |t| t.tick());
+                let tick = Tick {
+                    at_ns: super::qpc_now_ns(),
+                    lane: self.t.slots[0].lane.as_ref().map(|l| l.probe()).unwrap_or_default(),
+                    events: self.ev.try_iter().collect(),
+                };
+                if !seen(&tick) {
+                    return;
+                }
+            }
+        }
+
+        /// コールバックの記録を溜め始める／やめる
+        pub fn record(&self, on: bool) {
+            self.recording.store(on, Ordering::Release);
+        }
+
+        /// 溜めたコールバックの記録を取り出す
+        pub fn take_callbacks(&self) -> Vec<Callback> {
+            self.recs.lock().map(|mut v| std::mem::take(&mut *v)).unwrap_or_default()
+        }
+
+        /// 枠0の音の穴の数え（本物のコールバックと同じ数え。9章の1）を読んで 0 に戻す
+        pub fn take_counts(&self) -> crate::audio::output::CallbackTally {
+            self.t.bank.take_counts()[0]
+        }
+
+        /// 枠0の Lane の様子
+        pub fn lane(&self) -> LaneProbe {
+            self.t.slots[0].lane.as_ref().map(|l| l.probe()).unwrap_or_default()
+        }
+    }
+
+    impl Drop for RealtimeRig {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            if let Some(h) = self.cb.take() {
+                let _ = h.join();
+            }
+            for s in self.t.slots.iter_mut() {
+                s.lane = None;
+            }
         }
     }
 }
